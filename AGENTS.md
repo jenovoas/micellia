@@ -14,7 +14,7 @@ Contexto para agentes que trabajen en este repositorio. La memoria operativa com
 - `make -C system check` (`cargo check`), `make -C system test` (`cargo test`), `make -C system build` (`cargo build --release`); todos con `PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1`.
 - Dashboard estático y biblioteca en `system/dashboard/`; artículos en `system/dashboard/docs/`; páginas SEO con `node system/dashboard/scripts/build-seo-pages.mjs` (`build-seo`).
 - Contenedor: `Dockerfile` y `compose.yaml` en la raíz; `build-image` usa `podman build -f ../Dockerfile ..` desde `system/`.
-- No exigir `graphify` ni `code-review-graph`: no están instalados en esta máquina.
+- Grafo de código: MCP global `codebase-memory-mcp` (índice central en `~/Proyectos/.codebase-memory`); no exigir herramientas anteriores.
 
 ## Reglas de dominio (no romper)
 
