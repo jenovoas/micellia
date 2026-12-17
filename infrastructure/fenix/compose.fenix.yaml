@@ -1,0 +1,40 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: /etc/micelia/db.env
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U micelia -d micelia"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [micelia-net]
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [micelia-net]
+  cortex:
+    image: micelia-cortex:3bc5780
+    restart: unless-stopped
+    env_file: /etc/micelia/app.env
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    ports: ["127.0.0.1:8084:8080"]
+    networks: [micelia-net]
+networks:
+  micelia-net:
+    name: micelia-net
+    driver: bridge
+volumes:
+  db-data:
+  redis-data:
