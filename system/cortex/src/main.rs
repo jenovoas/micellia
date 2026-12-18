@@ -14,6 +14,7 @@ use axum::{
 use tower_http::cors::CorsLayer;
 
 // Configuración por defecto
+const DEFAULT_TCP_BIND_ADDR: &str = "127.0.0.1";
 const TCP_PORT: u16 = 4000;
 const HTTP_PORT: u16 = 8080;
 const PG_URL: &str = "postgresql://postgres:postgres@localhost:5432/micelia";
@@ -85,6 +86,7 @@ async fn main() {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(TCP_PORT);
+    let tcp_bind_addr = resolve_tcp_bind_addr(std::env::var("TCP_BIND_ADDR").ok(), tcp_port);
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "../dashboard".to_string());
 
     // Conexión opcional a base de datos PostgreSQL (TruthSync)
@@ -158,7 +160,7 @@ async fn main() {
 
     let orders_api_token = parse_orders_api_token(std::env::var("ORDERS_API_TOKEN").ok());
     if orders_api_token.is_none() {
-        eprintln!("AVISO: ORDERS_API_TOKEN no configurado; la API de órdenes operará en modo fail-closed (401 Unauthorized).");
+        eprintln!("AVISO: ORDERS_API_TOKEN no configurado; /api/orders y /ws operarán en modo fail-closed (401 Unauthorized).");
     }
 
     // Inicializar estado compartido y canal de transmisión
@@ -175,11 +177,10 @@ async fn main() {
     let state_tcp = app_state.clone();
     let state_http = app_state.clone();
 
-    // 1. Iniciar Servidor TCP para Firmware del Nodo
+    // 1. Iniciar Servidor TCP para Firmware del Nodo (por defecto restringido a loopback 127.0.0.1)
     tokio::spawn(async move {
-        let bind_addr = format!("0.0.0.0:{}", tcp_port);
-        let listener = TokioTcpListener::bind(&bind_addr).await.unwrap();
-        println!("TCP Listener: Escuchando firmware en {}", bind_addr);
+        let listener = TokioTcpListener::bind(&tcp_bind_addr).await.unwrap();
+        println!("TCP Listener: Escuchando firmware en {}", tcp_bind_addr);
 
         loop {
             if let Ok((socket, addr)) = listener.accept().await {
@@ -200,6 +201,13 @@ async fn main() {
 }
 
 fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
+    let ws_route = Router::new()
+        .route("/ws", get(ws_handler))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_ws_auth,
+        ));
+
     let orders_routes = Router::new()
         .route("/api/orders", get(get_orders).post(create_order))
         .route("/api/orders/status", put(update_order_status))
@@ -209,11 +217,25 @@ fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
         ));
 
     Router::new()
-        .route("/ws", get(ws_handler))
+        .merge(ws_route)
         .merge(orders_routes)
         .fallback_service(tower_http::services::ServeDir::new(static_dir))
         .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+fn resolve_tcp_bind_addr(raw: Option<String>, port: u16) -> String {
+    let host = raw
+        .and_then(|value| {
+            let trimmed = value.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        })
+        .unwrap_or_else(|| DEFAULT_TCP_BIND_ADDR.to_string());
+    format!("{}:{}", host, port)
 }
 
 fn parse_orders_api_token(raw: Option<String>) -> Option<String> {
@@ -278,6 +300,65 @@ async fn require_orders_auth(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     if !is_orders_authorized(state.orders_api_token.as_deref(), request.headers()) {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({
+                "status": "error",
+                "error": "unauthorized"
+            })),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+#[derive(Debug, Deserialize)]
+struct WsAuthQuery {
+    token: Option<String>,
+}
+
+fn extract_ws_token(headers: &axum::http::HeaderMap, uri: &axum::http::Uri) -> Option<String> {
+    if let Some(header_token) = extract_presented_token(headers) {
+        return Some(header_token.to_string());
+    }
+
+    if let Ok(axum::extract::Query(query)) = axum::extract::Query::<WsAuthQuery>::try_from_uri(uri) {
+        if let Some(token) = query.token {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    None
+}
+
+fn is_ws_authorized(
+    expected_token: Option<&str>,
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> bool {
+    let Some(expected) = expected_token.filter(|t| !t.trim().is_empty()) else {
+        // Fail-closed: si no hay token configurado en el servidor, rechazar siempre.
+        return false;
+    };
+    let Some(presented) = extract_ws_token(headers, uri) else {
+        return false;
+    };
+    constant_time_eq(expected.as_bytes(), presented.as_bytes())
+}
+
+async fn require_ws_auth(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !is_ws_authorized(
+        state.orders_api_token.as_deref(),
+        request.headers(),
+        request.uri(),
+    ) {
         return (
             axum::http::StatusCode::UNAUTHORIZED,
             axum::Json(serde_json::json!({
@@ -438,7 +519,7 @@ mod telemetry_tests {
 
 #[cfg(test)]
 mod orders_auth_tests {
-    use super::{build_app, constant_time_eq, parse_orders_api_token, AppState, ChamberState};
+    use super::{build_app, constant_time_eq, parse_orders_api_token, resolve_tcp_bind_addr, AppState, ChamberState};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -585,6 +666,125 @@ mod orders_auth_tests {
         let (status_put, body_put) = send_http_request(Some("expected-test-token"), &put_req).await;
         assert_eq!(status_put, 200);
         assert!(body_put.contains("\"status\":\"success\""));
+    }
+
+    async fn send_ws_handshake(
+        orders_api_token: Option<&str>,
+        path_and_query: &str,
+        extra_headers: &str,
+    ) -> (u16, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_app(test_state(orders_api_token), ".".to_string());
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{}\r\n",
+            path_and_query, extra_headers
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        server.abort();
+
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let status_code = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("valid HTTP status line");
+        (status_code, text)
+    }
+
+    #[test]
+    fn resolve_tcp_bind_addr_defaults_to_loopback() {
+        assert_eq!(resolve_tcp_bind_addr(None, 4000), "127.0.0.1:4000");
+        assert_eq!(resolve_tcp_bind_addr(Some("  \n".to_string()), 4000), "127.0.0.1:4000");
+        assert_eq!(resolve_tcp_bind_addr(Some(" 10.0.0.5 ".to_string()), 4000), "10.0.0.5:4000");
+    }
+
+    #[tokio::test]
+    async fn ws_fails_closed_when_token_is_not_configured() {
+        let (status_header, _) = send_ws_handshake(
+            None,
+            "/ws",
+            "Authorization: Bearer any-token\r\n",
+        )
+        .await;
+        assert_eq!(status_header, 401);
+
+        let (status_query, _) = send_ws_handshake(None, "/ws?token=any-token", "").await;
+        assert_eq!(status_query, 401);
+    }
+
+    #[tokio::test]
+    async fn ws_rejects_missing_and_invalid_tokens() {
+        let (status_missing, _) = send_ws_handshake(Some("expected-test-token"), "/ws", "").await;
+        assert_eq!(status_missing, 401);
+
+        let (status_invalid_query, _) =
+            send_ws_handshake(Some("expected-test-token"), "/ws?token=wrong-token", "").await;
+        assert_eq!(status_invalid_query, 401);
+
+        let (status_invalid_bearer, _) = send_ws_handshake(
+            Some("expected-test-token"),
+            "/ws",
+            "Authorization: Bearer wrong-token\r\n",
+        )
+        .await;
+        assert_eq!(status_invalid_bearer, 401);
+
+        let (status_invalid_apikey, _) = send_ws_handshake(
+            Some("expected-test-token"),
+            "/ws",
+            "X-API-Key: wrong-token\r\n",
+        )
+        .await;
+        assert_eq!(status_invalid_apikey, 401);
+    }
+
+    #[tokio::test]
+    async fn ws_accepts_valid_token_and_upgrades_to_websocket() {
+        let (status_bearer, _) = send_ws_handshake(
+            Some("expected-test-token"),
+            "/ws",
+            "Authorization: Bearer expected-test-token\r\n",
+        )
+        .await;
+        assert_eq!(status_bearer, 101);
+
+        let (status_apikey, _) = send_ws_handshake(
+            Some("expected-test-token"),
+            "/ws",
+            "X-API-Key: expected-test-token\r\n",
+        )
+        .await;
+        assert_eq!(status_apikey, 101);
+
+        let (status_query, _) = send_ws_handshake(
+            Some("expected-test-token"),
+            "/ws?token=expected-test-token",
+            "",
+        )
+        .await;
+        assert_eq!(status_query, 101);
     }
 }
 

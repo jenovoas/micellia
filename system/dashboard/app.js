@@ -295,13 +295,83 @@ tabSec.addEventListener("click", () => {
 });
 
 // ==========================================================================
+// AUTENTICACIÓN CORTEX API (/api/orders y /ws) SIN SECRETOS HARDCODEADOS
+// ==========================================================================
+const ORDERS_API_TOKEN_STORAGE_KEY = "micelia_orders_api_token";
+
+function getOrdersApiToken(options = {}) {
+    const { promptIfMissing = false } = options;
+    let token = (sessionStorage.getItem(ORDERS_API_TOKEN_STORAGE_KEY) || "").trim();
+    if (!token && promptIfMissing) {
+        const entered = window.prompt("Ingresa el token ORDERS_API_TOKEN de Cortex (solo se guarda en sessionStorage):");
+        if (entered && entered.trim()) {
+            token = entered.trim();
+            sessionStorage.setItem(ORDERS_API_TOKEN_STORAGE_KEY, token);
+        }
+    }
+    return token;
+}
+
+function clearOrdersApiToken() {
+    sessionStorage.removeItem(ORDERS_API_TOKEN_STORAGE_KEY);
+}
+
+function buildOrdersAuthHeaders(extraHeaders = {}, options = {}) {
+    const token = getOrdersApiToken(options);
+    if (!token) {
+        return { ...extraHeaders };
+    }
+    return {
+        ...extraHeaders,
+        Authorization: `Bearer ${token}`,
+    };
+}
+
+function configureOrdersApiToken() {
+    const current = getOrdersApiToken();
+    const entered = window.prompt(
+        "Configura el token ORDERS_API_TOKEN de Cortex (deja vacío para limpiar):",
+        current
+    );
+    if (entered === null) return;
+    const trimmed = entered.trim();
+    if (trimmed) {
+        sessionStorage.setItem(ORDERS_API_TOKEN_STORAGE_KEY, trimmed);
+        addLog("sec", "success", "Token ORDERS_API_TOKEN guardado en sessionStorage.");
+    } else {
+        clearOrdersApiToken();
+        addLog("sec", "warning", "Token ORDERS_API_TOKEN eliminado de sessionStorage.");
+    }
+    if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.close();
+    } else {
+        connectWebSocket();
+    }
+}
+
+// ==========================================================================
 // CONEXIÓN WEBSOCKET CON CORTEX BACKEND
 // ==========================================================================
 let socket = null;
+let wsReconnectTimer = null;
 
 function connectWebSocket() {
+    if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+    }
+    const token = getOrdersApiToken();
+    if (!token) {
+        addLog("obs", "warning", "ORDERS_API_TOKEN no configurado en sessionStorage; usa 'Token API Cortex' para conectar /ws.");
+        const statusText = document.querySelector(".status-text");
+        const pulseDot = document.querySelector(".pulse-dot");
+        if (statusText) statusText.textContent = "Cortex Auth Required";
+        if (pulseDot) pulseDot.className = "pulse-dot";
+        return;
+    }
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = location.host ? `${wsProto}//${location.host}/ws` : "ws://127.0.0.1:8080/ws";
+    const baseWsUrl = location.host ? `${wsProto}//${location.host}/ws` : "ws://127.0.0.1:8080/ws";
+    const wsUrl = `${baseWsUrl}?token=${encodeURIComponent(token)}`;
     socket = new WebSocket(wsUrl);
 
     socket.onopen = () => {
@@ -367,7 +437,9 @@ function connectWebSocket() {
         addLog("obs", "warning", "WebSocket desconectado. Ejecutando en modo de simulación offline.");
         document.querySelector(".status-text").textContent = "Cortex Offline (Simulado)";
         document.querySelector(".pulse-dot").className = "pulse-dot green"; // mantenemos pulso por la simulación local
-        setTimeout(connectWebSocket, 5000);
+        if (getOrdersApiToken()) {
+            wsReconnectTimer = setTimeout(connectWebSocket, 5000);
+        }
     };
 
     socket.onerror = (error) => {
@@ -528,7 +600,17 @@ window.changeUserRole = function(email, newRole) {
 async function loadAdminOrders() {
     const tableBody = document.getElementById("admin-orders-table-body");
     try {
-        const response = await fetch("/api/orders");
+        const response = await fetch("/api/orders", {
+            headers: buildOrdersAuthHeaders({}, { promptIfMissing: true })
+        });
+        if (response.status === 401) {
+            clearOrdersApiToken();
+            tableBody.innerHTML = `<tr><td colspan="7" style="padding: 2rem; text-align: center; color: #f87171;">Autenticación requerida (401). Configura ORDERS_API_TOKEN usando 'Token API Cortex'.</td></tr>`;
+            return;
+        }
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
         const orders = await response.json();
         
         if (orders.length === 0) {
@@ -576,9 +658,17 @@ async function changeOrderStatus(orderId, newStatus) {
     try {
         const response = await fetch("/api/orders/status", {
             method: "PUT",
-            headers: { "Content-Type": "application/json" },
+            headers: buildOrdersAuthHeaders({ "Content-Type": "application/json" }, { promptIfMissing: true }),
             body: JSON.stringify({ order_id: orderId, new_status: newStatus })
         });
+        if (response.status === 401) {
+            clearOrdersApiToken();
+            alert("Token ORDERS_API_TOKEN inválido o no configurado (401 Unauthorized).");
+            return;
+        }
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
         const data = await response.json();
         if (data.status === "success") {
             addLog("obs", "info", `Pedido #${orderId} actualizado a '${newStatus}' y firmado en TruthSync.`);
@@ -657,10 +747,17 @@ if (savedUser) {
     }
 }
 
+// Botón de configuración de token API
+const btnApiToken = document.getElementById("btn-api-token");
+if (btnApiToken) {
+    btnApiToken.addEventListener("click", configureOrdersApiToken);
+}
+
 // Botón de cerrar sesión
 const btnLogout = document.getElementById("btn-logout");
 if (btnLogout) {
     btnLogout.addEventListener("click", () => {
+        clearOrdersApiToken();
         localStorage.removeItem("micelia_current_user");
         window.location.href = "index.html";
     });
