@@ -44,6 +44,7 @@ services:
       PORT: 8080
       TCP_PORT: 4000
       STATIC_DIR: /app/dashboard
+      ORDERS_API_TOKEN: ${ORDERS_API_TOKEN:-}
     depends_on:
       micelia-db:
         condition: service_healthy
