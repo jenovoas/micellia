@@ -295,58 +295,115 @@ tabSec.addEventListener("click", () => {
 });
 
 // ==========================================================================
-// AUTENTICACIÓN CORTEX API (/api/orders y /ws) SIN SECRETOS HARDCODEADOS
+// AUTENTICACIÓN CORTEX API (JWT RS256 / PORTAL SSO + M2M CON X-Tenant-Id)
 // ==========================================================================
-const ORDERS_API_TOKEN_STORAGE_KEY = "micelia_orders_api_token";
+const AUTH_TOKEN_STORAGE_KEY = "micelia_session_token";
+const TENANT_ID_STORAGE_KEY = "micelia_tenant_id";
+let currentAuthSession = null;
 
-function getOrdersApiToken(options = {}) {
-    const { promptIfMissing = false } = options;
-    let token = (sessionStorage.getItem(ORDERS_API_TOKEN_STORAGE_KEY) || "").trim();
-    if (!token && promptIfMissing) {
-        const entered = window.prompt("Ingresa el token ORDERS_API_TOKEN de Cortex (solo se guarda en sessionStorage):");
-        if (entered && entered.trim()) {
-            token = entered.trim();
-            sessionStorage.setItem(ORDERS_API_TOKEN_STORAGE_KEY, token);
+function getStoredAuthToken() {
+    return (sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY) || "").trim();
+}
+
+function getStoredTenantId() {
+    return (sessionStorage.getItem(TENANT_ID_STORAGE_KEY) || "").trim();
+}
+
+function clearAuthSessionStorage() {
+    sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    sessionStorage.removeItem(TENANT_ID_STORAGE_KEY);
+    currentAuthSession = null;
+}
+
+function buildOrdersAuthHeaders(extraHeaders = {}) {
+    const headers = { ...extraHeaders };
+    const token = getStoredAuthToken();
+    const tenantId = getStoredTenantId();
+    if (token) {
+        headers.Authorization = `Bearer ${token}`;
+    }
+    if (tenantId) {
+        headers["X-Tenant-Id"] = tenantId;
+    }
+    return headers;
+}
+
+function showAuthGate(errorMessage = "") {
+    const modal = document.getElementById("auth-gate-modal");
+    const errEl = document.getElementById("auth-gate-error");
+    if (modal) modal.style.display = "flex";
+    if (errEl) {
+        if (errorMessage) {
+            errEl.textContent = errorMessage;
+            errEl.style.display = "block";
+        } else {
+            errEl.style.display = "none";
         }
     }
-    return token;
 }
 
-function clearOrdersApiToken() {
-    sessionStorage.removeItem(ORDERS_API_TOKEN_STORAGE_KEY);
-}
-
-function buildOrdersAuthHeaders(extraHeaders = {}, options = {}) {
-    const token = getOrdersApiToken(options);
-    if (!token) {
-        return { ...extraHeaders };
-    }
-    return {
-        ...extraHeaders,
-        Authorization: `Bearer ${token}`,
-    };
+function hideAuthGate() {
+    const modal = document.getElementById("auth-gate-modal");
+    if (modal) modal.style.display = "none";
 }
 
 function configureOrdersApiToken() {
-    const current = getOrdersApiToken();
-    const entered = window.prompt(
-        "Configura el token ORDERS_API_TOKEN de Cortex (deja vacío para limpiar):",
-        current
-    );
-    if (entered === null) return;
-    const trimmed = entered.trim();
-    if (trimmed) {
-        sessionStorage.setItem(ORDERS_API_TOKEN_STORAGE_KEY, trimmed);
-        addLog("sec", "success", "Token ORDERS_API_TOKEN guardado en sessionStorage.");
-    } else {
-        clearOrdersApiToken();
-        addLog("sec", "warning", "Token ORDERS_API_TOKEN eliminado de sessionStorage.");
-    }
-    if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.close();
-    } else {
+    showAuthGate();
+}
+
+async function initAuthenticatedSession() {
+    // Limpiar restos legacy de autenticación simulada en localStorage
+    localStorage.removeItem("micelia_current_user");
+    localStorage.removeItem("micelia_users");
+
+    try {
+        const res = await fetch("/api/auth/session", {
+            credentials: "include",
+            headers: buildOrdersAuthHeaders(),
+        });
+        if (!res.ok) {
+            currentAuthSession = null;
+            const statusText = document.querySelector(".status-text");
+            const pulseDot = document.querySelector(".pulse-dot");
+            if (statusText) statusText.textContent = "Cortex Auth Required";
+            if (pulseDot) pulseDot.className = "pulse-dot";
+            if (window.self === window.top) {
+                showAuthGate(res.status === 403 ? "Organización no autorizada o inactiva." : "");
+            }
+            return false;
+        }
+        currentAuthSession = await res.json();
+        hideAuthGate();
+
+        const subtitle = document.querySelector(".subtitle");
+        if (subtitle) {
+            const label = currentAuthSession.email || currentAuthSession.sub;
+            subtitle.innerHTML = `Monitoreo en tiempo real bajo Protocolo Yatra S60 · Org: <strong>${currentAuthSession.tenant_id}</strong> · ${label} (${currentAuthSession.profile})`;
+        }
+
         connectWebSocket();
+        verifyTruthSyncStatus();
+        return true;
+    } catch (e) {
+        console.error("Error verificando sesión en Cortex:", e);
+        return false;
     }
+}
+
+async function verifyTruthSyncStatus() {
+    try {
+        const res = await fetch("/api/truthsync/verify", {
+            credentials: "include",
+            headers: buildOrdersAuthHeaders(),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.chain_valid) {
+            addLog("sec", "success", `TruthSync [${data.tenant_id}]: Cadena SHA-256 íntegra (${data.ledger_entries} eventos, ${data.orders_count} pedidos).`);
+        } else {
+            addLog("sec", "warning", `TruthSync [${data.tenant_id}]: ¡Discrepancia detectada en cadena SHA-256!`);
+        }
+    } catch (_) {}
 }
 
 // ==========================================================================
@@ -360,18 +417,18 @@ function connectWebSocket() {
         clearTimeout(wsReconnectTimer);
         wsReconnectTimer = null;
     }
-    const token = getOrdersApiToken();
-    if (!token) {
-        addLog("obs", "warning", "ORDERS_API_TOKEN no configurado en sessionStorage; usa 'Token API Cortex' para conectar /ws.");
-        const statusText = document.querySelector(".status-text");
-        const pulseDot = document.querySelector(".pulse-dot");
-        if (statusText) statusText.textContent = "Cortex Auth Required";
-        if (pulseDot) pulseDot.className = "pulse-dot";
+    if (!currentAuthSession) {
         return;
     }
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
     const baseWsUrl = location.host ? `${wsProto}//${location.host}/ws` : "ws://127.0.0.1:8080/ws";
-    const wsUrl = `${baseWsUrl}?token=${encodeURIComponent(token)}`;
+    const params = new URLSearchParams();
+    const token = getStoredAuthToken();
+    const tenantId = getStoredTenantId();
+    if (token) params.set("token", token);
+    if (tenantId) params.set("tenant_id", tenantId);
+    const queryStr = params.toString();
+    const wsUrl = queryStr ? `${baseWsUrl}?${queryStr}` : baseWsUrl;
     socket = new WebSocket(wsUrl);
 
     socket.onopen = () => {
@@ -434,10 +491,10 @@ function connectWebSocket() {
 
     socket.onclose = () => {
         console.log("WebSocket connection closed. Retrying in 5 seconds...");
-        addLog("obs", "warning", "WebSocket desconectado. Ejecutando en modo de simulación offline.");
-        document.querySelector(".status-text").textContent = "Cortex Offline (Simulado)";
-        document.querySelector(".pulse-dot").className = "pulse-dot green"; // mantenemos pulso por la simulación local
-        if (getOrdersApiToken()) {
+        addLog("obs", "warning", "WebSocket desconectado.");
+        document.querySelector(".status-text").textContent = "Cortex Reconectando...";
+        document.querySelector(".pulse-dot").className = "pulse-dot";
+        if (currentAuthSession) {
             wsReconnectTimer = setTimeout(connectWebSocket, 5000);
         }
     };
@@ -520,92 +577,41 @@ btnMlForecast.addEventListener("click", (e) => { e.preventDefault(); switchView(
 if (btnDossier) btnDossier.addEventListener("click", (e) => { e.preventDefault(); switchView("dossier"); });
 if (btnUsers) btnUsers.addEventListener("click", (e) => { e.preventDefault(); switchView("users"); });
 
-// Gestión de Usuarios en el Panel
+// Identidad activa en el Panel (provista por /api/auth/session)
 window.loadAndRenderUsers = function() {
     const tableBody = document.getElementById("users-table-body");
     if (!tableBody) return;
-    
-    let users = [];
-    const saved = localStorage.getItem("micelia_users");
-    if (saved) {
-        users = JSON.parse(saved);
-    }
-    
-    if (users.length === 0) {
-        tableBody.innerHTML = `<tr><td colspan="4" style="padding: 2rem; text-align: center; color: var(--text-muted);">No hay usuarios registrados.</td></tr>`;
+
+    if (!currentAuthSession) {
+        tableBody.innerHTML = `<tr><td colspan="4" style="padding: 2rem; text-align: center; color: var(--text-muted);">No hay sesión autenticada.</td></tr>`;
         return;
     }
-    
-    let html = "";
-    users.forEach(u => {
-        const roleName = u.role === "operator" ? "Operador" : (u.role === "editor" ? "Editor de Contenidos" : "Cliente");
-        html += `
-            <tr style="border-bottom: 1px solid rgba(195,181,159,0.08); hover: background: rgba(255,255,255,0.02);">
-                <td style="padding: 1rem; color: var(--text-primary); font-weight: 500;">${u.name}</td>
-                <td style="padding: 1rem; color: var(--text-muted);">${u.email}</td>
-                <td style="padding: 1rem;">
-                    <span style="display: inline-block; padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.8rem; font-weight: 600; 
-                        background: ${u.role === 'operator' ? 'rgba(74,140,66,0.15)' : (u.role === 'editor' ? 'rgba(195,181,159,0.15)' : 'rgba(255,255,255,0.05)')}; 
-                        color: ${u.role === 'operator' ? '#81c784' : (u.role === 'editor' ? '#c3b59f' : 'var(--text-muted)')};">
-                        ${roleName}
-                    </span>
-                </td>
-                <td style="padding: 1rem;">
-                    <select onchange="changeUserRole('${u.email}', this.value)" style="background: rgba(0,0,0,0.4); border: 1px solid rgba(195,181,159,0.2); border-radius: 6px; padding: 0.35rem 0.5rem; color: #fff; font-family: var(--font-sans); cursor: pointer; outline: none;">
-                        <option value="customer" ${u.role === "customer" ? "selected" : ""}>Cliente</option>
-                        <option value="editor" ${u.role === "editor" ? "selected" : ""}>Editor de Contenidos</option>
-                        <option value="operator" ${u.role === "operator" ? "selected" : ""}>Operador</option>
-                    </select>
-                </td>
-            </tr>
-        `;
-    });
-    tableBody.innerHTML = html;
-};
 
-window.changeUserRole = function(email, newRole) {
-    let users = [];
-    const saved = localStorage.getItem("micelia_users");
-    if (saved) {
-        users = JSON.parse(saved);
-    }
-    
-    users = users.map(u => {
-        if (u.email.toLowerCase() === email.toLowerCase()) {
-            u.role = newRole;
-        }
-        return u;
-    });
-    
-    localStorage.setItem("micelia_users", JSON.stringify(users));
-    
-    // Si modificó su propio rol, actualizar la sesión actual
-    const current = localStorage.getItem("micelia_current_user");
-    if (current) {
-        const parsed = JSON.parse(current);
-        if (parsed.email.toLowerCase() === email.toLowerCase()) {
-            parsed.role = newRole;
-            localStorage.setItem("micelia_current_user", JSON.stringify(parsed));
-            // Si el rol ya no es operator, sacarlo de admin.html
-            if (newRole !== "operator") {
-                alert("Tu rol ha cambiado. Serás redirigido a la página de inicio.");
-                window.location.href = "index.html";
-            }
-        }
-    }
-    
-    loadAndRenderUsers();
+    const u = currentAuthSession;
+    tableBody.innerHTML = `
+        <tr style="border-bottom: 1px solid rgba(195,181,159,0.08);">
+            <td style="padding: 1rem; color: var(--text-primary); font-weight: 500;">${u.sub}</td>
+            <td style="padding: 1rem; color: var(--text-muted);">${u.email || "—"}</td>
+            <td style="padding: 1rem; color: var(--accent-gold); font-weight: 600;">${u.tenant_id}</td>
+            <td style="padding: 1rem;">
+                <span style="display: inline-block; padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.8rem; font-weight: 600; background: rgba(74,140,66,0.15); color: #81c784;">
+                    ${u.role} / ${u.profile}
+                </span>
+            </td>
+        </tr>
+    `;
 };
 
 async function loadAdminOrders() {
     const tableBody = document.getElementById("admin-orders-table-body");
     try {
         const response = await fetch("/api/orders", {
-            headers: buildOrdersAuthHeaders({}, { promptIfMissing: true })
+            credentials: "include",
+            headers: buildOrdersAuthHeaders()
         });
-        if (response.status === 401) {
-            clearOrdersApiToken();
-            tableBody.innerHTML = `<tr><td colspan="7" style="padding: 2rem; text-align: center; color: #f87171;">Autenticación requerida (401). Configura ORDERS_API_TOKEN usando 'Token API Cortex'.</td></tr>`;
+        if (response.status === 401 || response.status === 403) {
+            tableBody.innerHTML = `<tr><td colspan="7" style="padding: 2rem; text-align: center; color: #f87171;">Sesión JWT RS256 requerida o sin acceso a la organización (${response.status}).</td></tr>`;
+            showAuthGate();
             return;
         }
         if (!response.ok) {
@@ -658,12 +664,13 @@ async function changeOrderStatus(orderId, newStatus) {
     try {
         const response = await fetch("/api/orders/status", {
             method: "PUT",
-            headers: buildOrdersAuthHeaders({ "Content-Type": "application/json" }, { promptIfMissing: true }),
+            credentials: "include",
+            headers: buildOrdersAuthHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify({ order_id: orderId, new_status: newStatus })
         });
-        if (response.status === 401) {
-            clearOrdersApiToken();
-            alert("Token ORDERS_API_TOKEN inválido o no configurado (401 Unauthorized).");
+        if (response.status === 401 || response.status === 403) {
+            alert("Sesión inválida o sin permiso en esta organización.");
+            showAuthGate();
             return;
         }
         if (!response.ok) {
@@ -737,28 +744,43 @@ function renderMlForecastChart() {
 updateStateUI();
 renderLogs();
 
-// Mostrar nombre del operador en el subtítulo
-const savedUser = localStorage.getItem("micelia_current_user");
-if (savedUser) {
-    const userObj = JSON.parse(savedUser);
-    const subtitle = document.querySelector(".subtitle");
-    if (subtitle) {
-        subtitle.innerHTML = `Monitoreo en tiempo real bajo Protocolo Yatra S60 · Operador: <strong>${userObj.name}</strong>`;
-    }
-}
-
-// Botón de configuración de token API
+// Botón de configuración de token / sesión JWT
 const btnApiToken = document.getElementById("btn-api-token");
 if (btnApiToken) {
     btnApiToken.addEventListener("click", configureOrdersApiToken);
+}
+
+const authGateForm = document.getElementById("auth-gate-form");
+if (authGateForm) {
+    authGateForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const tokenInput = document.getElementById("auth-gate-token");
+        const tenantInput = document.getElementById("auth-gate-tenant");
+        const tokenVal = tokenInput ? tokenInput.value.trim() : "";
+        const tenantVal = tenantInput ? tenantInput.value.trim() : "";
+        if (tokenVal) {
+            sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, tokenVal);
+        } else {
+            sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+        }
+        if (tenantVal) {
+            sessionStorage.setItem(TENANT_ID_STORAGE_KEY, tenantVal);
+        } else {
+            sessionStorage.removeItem(TENANT_ID_STORAGE_KEY);
+        }
+        const ok = await initAuthenticatedSession();
+        if (!ok) {
+            showAuthGate("Token JWT/M2M inválido, expirado o sin organización autorizada.");
+        }
+    });
 }
 
 // Botón de cerrar sesión
 const btnLogout = document.getElementById("btn-logout");
 if (btnLogout) {
     btnLogout.addEventListener("click", () => {
-        clearOrdersApiToken();
-        localStorage.removeItem("micelia_current_user");
+        clearAuthSessionStorage();
+        if (socket) socket.close();
         window.location.href = "index.html";
     });
 }
@@ -793,9 +815,8 @@ function saveTasks(tasks) {
 
 function loadAndRenderTasks() {
     const tasks = getTasks();
-    const currentUser = JSON.parse(localStorage.getItem("micelia_current_user"));
-    const userEmail = currentUser ? currentUser.email.toLowerCase() : "";
-    const isAdmin = (userEmail === "maria.angelica@micelia.cl");
+    const userEmail = currentAuthSession && currentAuthSession.email ? currentAuthSession.email.toLowerCase() : "";
+    const isAdmin = currentAuthSession && (currentAuthSession.profile === "portal_admin" || currentAuthSession.profile === "employee" || userEmail === "maria.angelica@micelia.cl");
 
     // 1. Mostrar/Ocultar paneles según privilegios
     const adminPanel = document.getElementById("admin-task-creation-panel");
@@ -991,5 +1012,5 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 });
 
-// Iniciar conexión real con Cortex
-connectWebSocket();
+// Iniciar verificación de sesión JWT RS256 y conexión WebSocket con Cortex
+initAuthenticatedSession();

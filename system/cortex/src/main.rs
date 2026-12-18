@@ -1,17 +1,40 @@
-use std::{io, sync::Arc};
-use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
-use tokio::sync::broadcast;
-use tokio::sync::RwLock;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
-use serde::{Serialize, Deserialize};
-use axum::{
-    routing::{get, put},
-    Router,
-    extract::ws::{WebSocketUpgrade, WebSocket, Message},
-    response::IntoResponse,
-    Json,
+mod auth;
+mod truthsync;
+
+use std::{
+    collections::HashMap,
+    io,
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        Arc,
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Extension, Path, Query, State,
+    },
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post, put},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
+use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
+use tokio::sync::{broadcast, RwLock};
 use tower_http::cors::CorsLayer;
+
+use crate::auth::{
+    authenticate_request, check_tenant_active, is_valid_tenant_id, parse_jwt_issuer,
+    parse_jwt_public_key, parse_non_empty_env, AuthContext, AuthError,
+};
+use crate::truthsync::{
+    compute_ledger_signature, compute_order_signature, compute_order_status_signature,
+    verify_ledger_chain, LedgerRecord, OrderRecord, GENESIS_SIGNATURE,
+};
 
 // Configuración por defecto
 const DEFAULT_TCP_BIND_ADDR: &str = "127.0.0.1";
@@ -19,10 +42,12 @@ const TCP_PORT: u16 = 4000;
 const HTTP_PORT: u16 = 8080;
 const PG_URL: &str = "postgresql://postgres:postgres@localhost:5432/micelia";
 const REDIS_URL: &str = "redis://127.0.0.1:6379/";
+const DEFAULT_TENANT_ID: &str = "micelia";
 
-// Estado del cultivo y la cámara autónoma
+// Estado del cultivo y la cámara autónoma por organización
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChamberState {
+    tenant_id: String,
     cell_id: String,
     current_state: String,
     temp_raw: i64,
@@ -33,24 +58,33 @@ struct ChamberState {
     extractor_active: bool,
 }
 
-impl Default for ChamberState {
-    fn default() -> Self {
+impl ChamberState {
+    fn for_tenant(tenant_id: &str) -> Self {
         Self {
+            tenant_id: tenant_id.to_string(),
             cell_id: "cell_001".to_string(),
             current_state: "FRUCTIFICACION".to_string(),
-            temp_raw: (19.5 * 216000.0) as i64, // ~19.5°C
-            hum_raw: (92.15 * 216000.0) as i64, // ~92.15%
-            co2_raw: 780 * 216000,           // 780 ppm
-            diff_press_raw: 2160,            // 0.01 units
+            temp_raw: (19.5 * 216000.0) as i64,  // ~19.5°C
+            hum_raw: (92.15 * 216000.0) as i64,  // ~92.15%
+            co2_raw: 780 * 216000,               // 780 ppm
+            diff_press_raw: 2160,                // 0.01 units
             damper_closed: false,
             extractor_active: true,
         }
     }
 }
 
+impl Default for ChamberState {
+    fn default() -> Self {
+        Self::for_tenant(DEFAULT_TENANT_ID)
+    }
+}
+
 // Telemetría entrante de los sensores del firmware
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct TelemetryPayload {
+    #[serde(default)]
+    tenant_id: Option<String>,
     cell_id: String,
     temp_raw: i64,
     hum_raw: i64,
@@ -64,12 +98,26 @@ struct DashboardAction {
     action: String, // "next_state", "trigger_alert"
 }
 
+#[derive(Debug, Clone)]
+struct TenantBroadcastEvent {
+    tenant_id: String,
+    payload: serde_json::Value,
+}
+
 struct AppState {
-    chamber: RwLock<ChamberState>,
-    tx: broadcast::Sender<serde_json::Value>,
+    chambers: RwLock<HashMap<String, ChamberState>>,
+    tx: broadcast::Sender<TenantBroadcastEvent>,
     pg_client: Option<tokio_postgres::Client>,
+    #[allow(dead_code)]
     redis_client: Option<redis::aio::Connection>,
     orders_api_token: Option<String>,
+    jwt_decoding_key: Option<jsonwebtoken::DecodingKey>,
+    jwt_issuer: String,
+    default_tenant_id: String,
+    memory_orders: RwLock<HashMap<String, Vec<OrderRecord>>>,
+    memory_ledger: RwLock<HashMap<String, Vec<LedgerRecord>>>,
+    next_order_id: AtomicI32,
+    next_ledger_id: AtomicI32,
 }
 
 #[tokio::main]
@@ -88,8 +136,11 @@ async fn main() {
         .unwrap_or(TCP_PORT);
     let tcp_bind_addr = resolve_tcp_bind_addr(std::env::var("TCP_BIND_ADDR").ok(), tcp_port);
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "../dashboard".to_string());
+    let default_tenant_id = parse_non_empty_env(std::env::var("DEFAULT_TENANT_ID").ok())
+        .filter(|t| is_valid_tenant_id(t))
+        .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string());
 
-    // Conexión opcional a base de datos PostgreSQL (TruthSync)
+    // Conexión opcional a base de datos PostgreSQL (TruthSync + portal_tenants)
     let pg_client = match tokio_postgres::connect(&pg_url, tokio_postgres::NoTls).await {
         Ok((client, connection)) => {
             tokio::spawn(async move {
@@ -98,40 +149,8 @@ async fn main() {
                 }
             });
             println!("TruthSync: Conectado a PostgreSQL en {}", pg_url);
-            
-            // Crear tabla de ledger si no existe
-            let _ = client.execute(
-                "CREATE TABLE IF NOT EXISTS truthsync_ledger (
-                    id SERIAL PRIMARY KEY,
-                    timestamp TIMESTAMPTZ DEFAULT NOW(),
-                    cell_id TEXT,
-                    state_from TEXT,
-                    state_to TEXT,
-                    signature TEXT
-                )",
-                &[]
-            ).await;
-            
-            // Crear tabla de pedidos si no existe
-            let _ = client.execute(
-                "CREATE TABLE IF NOT EXISTS truthsync_orders (
-                    id SERIAL PRIMARY KEY,
-                    timestamp TIMESTAMPTZ DEFAULT NOW(),
-                    customer_name TEXT,
-                    customer_email TEXT,
-                    items TEXT,
-                    total_amount INT,
-                    status TEXT DEFAULT 'Procesando',
-                    signature TEXT
-                )",
-                &[]
-            ).await;
 
-            // Ejecutar migración para agregar columna status en caso de que ya exista la tabla vieja
-            let _ = client.execute(
-                "ALTER TABLE truthsync_orders ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'Procesando'",
-                &[]
-            ).await;
+            init_pg_schema(&client, &default_tenant_id).await;
             Some(client)
         }
         Err(_) => {
@@ -158,22 +177,39 @@ async fn main() {
         }
     };
 
-    let orders_api_token = parse_orders_api_token(std::env::var("ORDERS_API_TOKEN").ok());
-    if orders_api_token.is_none() {
-        eprintln!("AVISO: ORDERS_API_TOKEN no configurado; /api/orders y /ws operarán en modo fail-closed (401 Unauthorized).");
+    let orders_api_token = parse_non_empty_env(std::env::var("ORDERS_API_TOKEN").ok());
+    let jwt_decoding_key = parse_jwt_public_key(std::env::var("JWT_PUBLIC_KEY").ok());
+    let jwt_issuer = parse_jwt_issuer(std::env::var("JWT_ISSUER").ok());
+
+    if jwt_decoding_key.is_none() {
+        eprintln!("AVISO: JWT_PUBLIC_KEY no configurado o inválido; autenticación de usuarios JWT operará en modo fail-closed (401 Unauthorized).");
+    }
+    if orders_api_token.is_none() && jwt_decoding_key.is_none() {
+        eprintln!("AVISO: Ni JWT_PUBLIC_KEY ni ORDERS_API_TOKEN configurados; endpoints protegidos operarán en modo fail-closed (401 Unauthorized).");
     }
 
-    // Inicializar estado compartido y canal de transmisión
     let (tx, _) = broadcast::channel(100);
+    let mut initial_chambers = HashMap::new();
+    initial_chambers.insert(
+        default_tenant_id.clone(),
+        ChamberState::for_tenant(&default_tenant_id),
+    );
+
     let app_state = Arc::new(AppState {
-        chamber: RwLock::new(ChamberState::default()),
+        chambers: RwLock::new(initial_chambers),
         tx,
         pg_client,
         redis_client: redis_conn,
         orders_api_token,
+        jwt_decoding_key,
+        jwt_issuer,
+        default_tenant_id,
+        memory_orders: RwLock::new(HashMap::new()),
+        memory_ledger: RwLock::new(HashMap::new()),
+        next_order_id: AtomicI32::new(1),
+        next_ledger_id: AtomicI32::new(1),
     });
 
-    // Clonar estado para las distintas tareas
     let state_tcp = app_state.clone();
     let state_http = app_state.clone();
 
@@ -195,9 +231,117 @@ async fn main() {
     // 2. Iniciar Servidor API Axum y WebSockets
     let app = build_app(state_http, static_dir);
 
-    let listener_http = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", http_port)).await.unwrap();
-    println!("API Gateway: Servidor HTTP/WebSocket listo en http://0.0.0.0:{}", http_port);
+    let listener_http = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", http_port))
+        .await
+        .unwrap();
+    println!(
+        "API Gateway: Servidor HTTP/WebSocket listo en http://0.0.0.0:{}",
+        http_port
+    );
     axum::serve(listener_http, app).await.unwrap();
+}
+
+async fn init_pg_schema(client: &tokio_postgres::Client, default_tenant_id: &str) {
+    // Tabla canónica portal_tenants (esquema compatible con pinguinoseguro_web)
+    let _ = client
+        .execute(
+            "CREATE TABLE IF NOT EXISTS portal_tenants (
+                id VARCHAR(100) PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                rut VARCHAR(10),
+                legal_name VARCHAR(200),
+                status VARCHAR(20) NOT NULL DEFAULT 'active',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )",
+            &[],
+        )
+        .await;
+
+    let _ = client
+        .execute(
+            "INSERT INTO portal_tenants (id, display_name, status) VALUES ($1, $2, 'active') ON CONFLICT (id) DO NOTHING",
+            &[&default_tenant_id, &"Micelia"],
+        )
+        .await;
+
+    // Tabla de ledger IoT / eventos TruthSync
+    let _ = client
+        .execute(
+            "CREATE TABLE IF NOT EXISTS truthsync_ledger (
+                id SERIAL PRIMARY KEY,
+                timestamp TIMESTAMPTZ DEFAULT NOW(),
+                tenant_id TEXT NOT NULL DEFAULT 'micelia',
+                cell_id TEXT,
+                state_from TEXT,
+                state_to TEXT,
+                prev_signature TEXT NOT NULL DEFAULT 'genesis',
+                signature TEXT
+            )",
+            &[],
+        )
+        .await;
+    let _ = client
+        .execute(
+            "ALTER TABLE truthsync_ledger ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'micelia'",
+            &[],
+        )
+        .await;
+    let _ = client
+        .execute(
+            "ALTER TABLE truthsync_ledger ADD COLUMN IF NOT EXISTS prev_signature TEXT NOT NULL DEFAULT 'genesis'",
+            &[],
+        )
+        .await;
+    let _ = client
+        .execute(
+            "CREATE INDEX IF NOT EXISTS truthsync_ledger_tenant_idx ON truthsync_ledger (tenant_id, id)",
+            &[],
+        )
+        .await;
+
+    // Tabla de pedidos TruthSync
+    let _ = client
+        .execute(
+            "CREATE TABLE IF NOT EXISTS truthsync_orders (
+                id SERIAL PRIMARY KEY,
+                timestamp TIMESTAMPTZ DEFAULT NOW(),
+                tenant_id TEXT NOT NULL DEFAULT 'micelia',
+                customer_name TEXT,
+                customer_email TEXT,
+                items TEXT,
+                total_amount INT,
+                status TEXT DEFAULT 'Procesando',
+                prev_signature TEXT NOT NULL DEFAULT 'genesis',
+                signature TEXT
+            )",
+            &[],
+        )
+        .await;
+    let _ = client
+        .execute(
+            "ALTER TABLE truthsync_orders ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'Procesando'",
+            &[],
+        )
+        .await;
+    let _ = client
+        .execute(
+            "ALTER TABLE truthsync_orders ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'micelia'",
+            &[],
+        )
+        .await;
+    let _ = client
+        .execute(
+            "ALTER TABLE truthsync_orders ADD COLUMN IF NOT EXISTS prev_signature TEXT NOT NULL DEFAULT 'genesis'",
+            &[],
+        )
+        .await;
+    let _ = client
+        .execute(
+            "CREATE INDEX IF NOT EXISTS truthsync_orders_tenant_idx ON truthsync_orders (tenant_id, id DESC)",
+            &[],
+        )
+        .await;
 }
 
 fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
@@ -208,173 +352,735 @@ fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
             require_ws_auth,
         ));
 
-    let orders_routes = Router::new()
+    let protected_routes = Router::new()
+        .route("/api/auth/session", get(get_auth_session))
         .route("/api/orders", get(get_orders).post(create_order))
         .route("/api/orders/status", put(update_order_status))
+        .route("/api/truthsync/verify", get(verify_truthsync))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            require_orders_auth,
+            require_auth,
         ));
 
+    let public_routes = Router::new()
+        .route("/health", get(health_handler))
+        .route("/api/store/catalog", get(get_store_catalog))
+        .route("/api/store/checkout", post(public_checkout))
+        .route("/api/store/orders/:id", get(get_public_order_status));
+
     Router::new()
+        .merge(public_routes)
         .merge(ws_route)
-        .merge(orders_routes)
+        .merge(protected_routes)
         .fallback_service(tower_http::services::ServeDir::new(static_dir))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
 fn resolve_tcp_bind_addr(raw: Option<String>, port: u16) -> String {
-    let host = raw
-        .and_then(|value| {
-            let trimmed = value.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        })
-        .unwrap_or_else(|| DEFAULT_TCP_BIND_ADDR.to_string());
+    let host = parse_non_empty_env(raw).unwrap_or_else(|| DEFAULT_TCP_BIND_ADDR.to_string());
     format!("{}:{}", host, port)
 }
 
-fn parse_orders_api_token(raw: Option<String>) -> Option<String> {
-    raw.and_then(|token| {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    })
+fn current_utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // Conversión simple civil_from_days (Howard Hinnant) para ISO-8601 UTC sin dependencias extra
+    let days = secs.div_euclid(86400);
+    let secs_of_day = secs.rem_euclid(86400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, m, d, hour, minute, second
+    )
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let len_match = a.len() == b.len();
-    let max_len = a.len().max(b.len());
-    let mut diff: u8 = if len_match { 0 } else { 1 };
-    for i in 0..max_len {
-        let lhs = a.get(i).copied().unwrap_or(0);
-        let rhs = b.get(i).copied().unwrap_or(0);
-        diff |= lhs ^ rhs;
-    }
-    std::hint::black_box(diff) == 0 && len_match
+async fn health_handler() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "micelia-cortex",
+        "timestamp": current_utc_timestamp(),
+    }))
 }
 
-fn extract_presented_token(headers: &axum::http::HeaderMap) -> Option<&str> {
-    if let Some(auth_val) = headers.get(axum::http::header::AUTHORIZATION) {
-        let auth_str = auth_val.to_str().ok()?;
-        if auth_str.len() >= 7 && auth_str[..7].eq_ignore_ascii_case("bearer ") {
-            let token = auth_str[7..].trim();
-            if !token.is_empty() {
-                return Some(token);
-            }
-        }
-        return None;
-    }
-
-    if let Some(api_key_val) = headers.get("x-api-key") {
-        let api_key_str = api_key_val.to_str().ok()?.trim();
-        if !api_key_str.is_empty() {
-            return Some(api_key_str);
-        }
-    }
-
-    None
-}
-
-fn is_orders_authorized(expected_token: Option<&str>, headers: &axum::http::HeaderMap) -> bool {
-    let Some(expected) = expected_token.filter(|t| !t.trim().is_empty()) else {
-        // Fail-closed: si no hay token configurado en el servidor, rechazar siempre.
-        return false;
-    };
-    let Some(presented) = extract_presented_token(headers) else {
-        return false;
-    };
-    constant_time_eq(expected.as_bytes(), presented.as_bytes())
-}
-
-async fn require_orders_auth(
-    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    request: axum::extract::Request,
+async fn require_auth(
+    State(state): State<Arc<AppState>>,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if !is_orders_authorized(state.orders_api_token.as_deref(), request.headers()) {
-        return (
-            axum::http::StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({
-                "status": "error",
-                "error": "unauthorized"
-            })),
-        )
-            .into_response();
-    }
-    next.run(request).await
-}
-
-#[derive(Debug, Deserialize)]
-struct WsAuthQuery {
-    token: Option<String>,
-}
-
-fn extract_ws_token(headers: &axum::http::HeaderMap, uri: &axum::http::Uri) -> Option<String> {
-    if let Some(header_token) = extract_presented_token(headers) {
-        return Some(header_token.to_string());
-    }
-
-    if let Ok(axum::extract::Query(query)) = axum::extract::Query::<WsAuthQuery>::try_from_uri(uri) {
-        if let Some(token) = query.token {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-
-    None
-}
-
-fn is_ws_authorized(
-    expected_token: Option<&str>,
-    headers: &axum::http::HeaderMap,
-    uri: &axum::http::Uri,
-) -> bool {
-    let Some(expected) = expected_token.filter(|t| !t.trim().is_empty()) else {
-        // Fail-closed: si no hay token configurado en el servidor, rechazar siempre.
-        return false;
-    };
-    let Some(presented) = extract_ws_token(headers, uri) else {
-        return false;
-    };
-    constant_time_eq(expected.as_bytes(), presented.as_bytes())
-}
-
-async fn require_ws_auth(
-    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    if !is_ws_authorized(
+    let auth = match authenticate_request(
+        state.jwt_decoding_key.as_ref(),
+        &state.jwt_issuer,
         state.orders_api_token.as_deref(),
         request.headers(),
         request.uri(),
+        false,
     ) {
-        return (
-            axum::http::StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({
-                "status": "error",
-                "error": "unauthorized"
-            })),
-        )
-            .into_response();
+        Ok(ctx) => ctx,
+        Err(err) => return err.into_response(),
+    };
+
+    if let Err(err) = check_tenant_active(state.pg_client.as_ref(), &auth.tenant_id).await {
+        return err.into_response();
     }
+
+    request.extensions_mut().insert(auth);
     next.run(request).await
+}
+
+async fn require_ws_auth(
+    State(state): State<Arc<AppState>>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let auth = match authenticate_request(
+        state.jwt_decoding_key.as_ref(),
+        &state.jwt_issuer,
+        state.orders_api_token.as_deref(),
+        request.headers(),
+        request.uri(),
+        true,
+    ) {
+        Ok(ctx) => ctx,
+        Err(err) => return err.into_response(),
+    };
+
+    if let Err(err) = check_tenant_active(state.pg_client.as_ref(), &auth.tenant_id).await {
+        return err.into_response();
+    }
+
+    request.extensions_mut().insert(auth);
+    next.run(request).await
+}
+
+async fn get_auth_session(Extension(auth): Extension<AuthContext>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "authenticated": true,
+        "sub": auth.user_id,
+        "email": auth.email,
+        "role": auth.role,
+        "profile": auth.profile,
+        "tenant_id": auth.tenant_id,
+        "is_machine": auth.is_machine,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct StoreQuery {
+    tenant_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PublicOrderTrackQuery {
+    email: String,
+    tenant_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+struct PublicCheckoutPayload {
+    tenant_id: Option<String>,
+    customer_name: String,
+    customer_email: String,
+    items: String,
+    total_amount: i32,
+}
+
+async fn resolve_public_tenant(
+    state: &AppState,
+    requested: Option<String>,
+) -> Result<String, AuthError> {
+    let tenant_id = requested
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.default_tenant_id.clone());
+
+    check_tenant_active(state.pg_client.as_ref(), &tenant_id).await?;
+    Ok(tenant_id)
+}
+
+async fn get_store_catalog(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<StoreQuery>,
+) -> Result<impl IntoResponse, AuthError> {
+    let tenant_id = resolve_public_tenant(&state, query.tenant_id).await?;
+
+    let products = vec![
+        serde_json::json!({
+            "id": "ostra-250",
+            "name": "Hongo Ostra Fresco (250g)",
+            "price": 2500,
+            "currency": "CLP",
+            "category": "fresco",
+            "description": "Cosechado el mismo día bajo telemetría Yatra S60."
+        }),
+        serde_json::json!({
+            "id": "ostra-500",
+            "name": "Hongo Ostra Fresco (500g)",
+            "price": 4500,
+            "currency": "CLP",
+            "category": "fresco",
+            "description": "Formato familiar con trazabilidad TruthSync."
+        }),
+        serde_json::json!({
+            "id": "pack-adulto-mayor-500",
+            "name": "Pack Adulto Mayor (500g)",
+            "price": 4000,
+            "currency": "CLP",
+            "category": "preferencial",
+            "description": "Pack nutricional de fácil digestión, disponible vía tienda o WhatsApp."
+        }),
+        serde_json::json!({
+            "id": "kit-autocultivo",
+            "name": "Kit de Autocultivo en Casa",
+            "price": 12900,
+            "currency": "CLP",
+            "category": "kit",
+            "description": "Bloque colonizado listo para fructificación en hogar."
+        }),
+    ];
+
+    Ok(Json(serde_json::json!({
+        "tenant_id": tenant_id,
+        "products": products
+    })))
+}
+
+async fn public_checkout(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PublicCheckoutPayload>,
+) -> Result<impl IntoResponse, AuthError> {
+    let tenant_id = resolve_public_tenant(&state, payload.tenant_id).await?;
+
+    if payload.customer_name.trim().is_empty()
+        || payload.customer_email.trim().is_empty()
+        || payload.items.trim().is_empty()
+        || payload.total_amount <= 0
+    {
+        return Err(AuthError::bad_request(
+            "invalid_order",
+            "Nombre, correo, detalle de productos y monto mayor a 0 son obligatorios",
+        ));
+    }
+
+    let order_req = OrderPayload {
+        tenant_id: Some(tenant_id.clone()),
+        customer_name: payload.customer_name.trim().to_string(),
+        customer_email: payload.customer_email.trim().to_string(),
+        items: payload.items.trim().to_string(),
+        total_amount: payload.total_amount,
+    };
+
+    let created = insert_tenant_order(&state, &tenant_id, &order_req).await;
+    Ok(Json(serde_json::json!({
+        "status": "success",
+        "id": created.id,
+        "tenant_id": created.tenant_id,
+        "prev_signature": created.prev_signature,
+        "signature": created.signature,
+    })))
+}
+
+async fn get_public_order_status(
+    State(state): State<Arc<AppState>>,
+    Path(order_id): Path<i32>,
+    Query(query): Query<PublicOrderTrackQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let tenant_id = resolve_public_tenant(&state, query.tenant_id)
+        .await
+        .map_err(|e| {
+            (
+                e.status,
+                Json(serde_json::json!({ "status": "error", "error": e.code })),
+            )
+        })?;
+    let email = query.email.trim().to_lowercase();
+    if email.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "status": "error", "error": "email_required" })),
+        ));
+    }
+
+    let orders = fetch_tenant_orders(&state, &tenant_id).await;
+    if let Some(order) = orders
+        .into_iter()
+        .find(|o| o.id == order_id && o.customer_email.to_lowercase() == email)
+    {
+        Ok(Json(serde_json::json!({
+            "id": order.id,
+            "tenant_id": order.tenant_id,
+            "timestamp": order.timestamp,
+            "items": order.items,
+            "total_amount": order.total_amount,
+            "status": order.status,
+            "prev_signature": order.prev_signature,
+            "signature": order.signature,
+        })))
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "status": "error", "error": "order_not_found" })),
+        ))
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+struct OrderPayload {
+    #[serde(default)]
+    tenant_id: Option<String>,
+    customer_name: String,
+    customer_email: String,
+    items: String,
+    total_amount: i32,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+struct OrderStatusPayload {
+    #[serde(default)]
+    tenant_id: Option<String>,
+    order_id: i32,
+    new_status: String,
+}
+
+async fn get_orders(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+) -> impl IntoResponse {
+    let orders = fetch_tenant_orders(&state, &auth.tenant_id).await;
+    Json(orders)
+}
+
+async fn create_order(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Json(payload): Json<OrderPayload>,
+) -> Result<impl IntoResponse, AuthError> {
+    if let Some(ref body_tenant) = payload.tenant_id {
+        if body_tenant.trim() != auth.tenant_id {
+            return Err(AuthError::forbidden(
+                "cross_tenant_denied",
+                "No puedes crear pedidos para otra organización",
+            ));
+        }
+    }
+
+    let created = insert_tenant_order(&state, &auth.tenant_id, &payload).await;
+    Ok(Json(serde_json::json!({
+        "status": "success",
+        "id": created.id,
+        "tenant_id": created.tenant_id,
+        "prev_signature": created.prev_signature,
+        "signature": created.signature,
+    })))
+}
+
+async fn update_order_status(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Json(payload): Json<OrderStatusPayload>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(ref body_tenant) = payload.tenant_id {
+        if body_tenant.trim() != auth.tenant_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "error": "cross_tenant_denied"
+                })),
+            ));
+        }
+    }
+
+    match update_tenant_order_status(&state, &auth.tenant_id, payload.order_id, &payload.new_status).await {
+        Some((prev_sig, signature)) => Ok(Json(serde_json::json!({
+            "status": "success",
+            "tenant_id": auth.tenant_id,
+            "order_id": payload.order_id,
+            "new_status": payload.new_status,
+            "prev_signature": prev_sig,
+            "signature": signature,
+        }))),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "status": "error",
+                "error": "order_not_found"
+            })),
+        )),
+    }
+}
+
+async fn verify_truthsync(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+) -> impl IntoResponse {
+    let entries = fetch_tenant_ledger(&state, &auth.tenant_id).await;
+    let valid = verify_ledger_chain(&entries);
+    let orders = fetch_tenant_orders(&state, &auth.tenant_id).await;
+
+    Json(serde_json::json!({
+        "tenant_id": auth.tenant_id,
+        "chain_valid": valid,
+        "ledger_entries": entries.len(),
+        "orders_count": orders.len(),
+        "latest_ledger_signature": entries.last().map(|e| e.signature.clone()),
+        "latest_order_signature": orders.first().map(|o| o.signature.clone()),
+    }))
+}
+
+async fn fetch_tenant_orders(state: &AppState, tenant_id: &str) -> Vec<OrderRecord> {
+    if let Some(ref pg) = state.pg_client {
+        let mut orders = Vec::new();
+        let rows = pg
+            .query(
+                "SELECT id, tenant_id, timestamp::text, customer_name, customer_email, items, total_amount, status, prev_signature, signature
+                 FROM truthsync_orders WHERE tenant_id = $1 ORDER BY id DESC",
+                &[&tenant_id],
+            )
+            .await;
+        if let Ok(rows_list) = rows {
+            for row in rows_list {
+                orders.push(OrderRecord {
+                    id: row.get(0),
+                    tenant_id: row.get(1),
+                    timestamp: row.get(2),
+                    customer_name: row.get(3),
+                    customer_email: row.get(4),
+                    items: row.get(5),
+                    total_amount: row.get(6),
+                    status: row.get(7),
+                    prev_signature: row.get(8),
+                    signature: row.get(9),
+                });
+            }
+        }
+        orders
+    } else {
+        let guard = state.memory_orders.read().await;
+        let mut list = guard.get(tenant_id).cloned().unwrap_or_default();
+        list.reverse(); // Orden DESC igual que SQL
+        list
+    }
+}
+
+async fn insert_tenant_order(
+    state: &AppState,
+    tenant_id: &str,
+    payload: &OrderPayload,
+) -> OrderRecord {
+    let prev_signature = if let Some(ref pg) = state.pg_client {
+        pg.query_opt(
+            "SELECT signature FROM truthsync_orders WHERE tenant_id = $1 ORDER BY id DESC LIMIT 1",
+            &[&tenant_id],
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|row| row.get::<_, String>(0))
+        .unwrap_or_else(|| GENESIS_SIGNATURE.to_string())
+    } else {
+        let guard = state.memory_orders.read().await;
+        guard
+            .get(tenant_id)
+            .and_then(|v| v.last())
+            .map(|o| o.signature.clone())
+            .unwrap_or_else(|| GENESIS_SIGNATURE.to_string())
+    };
+
+    let signature = compute_order_signature(
+        &prev_signature,
+        tenant_id,
+        &payload.customer_email,
+        &payload.items,
+        payload.total_amount,
+    );
+
+    println!(
+        "TruthSync Order Ledger [{}]: Registrando pedido de {} (Firma: {})",
+        tenant_id, payload.customer_name, signature
+    );
+
+    let now = current_utc_timestamp();
+    let new_id = if let Some(ref pg) = state.pg_client {
+        let res = pg
+            .query(
+                "INSERT INTO truthsync_orders (tenant_id, customer_name, customer_email, items, total_amount, prev_signature, signature)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+                &[
+                    &tenant_id,
+                    &payload.customer_name,
+                    &payload.customer_email,
+                    &payload.items,
+                    &payload.total_amount,
+                    &prev_signature,
+                    &signature,
+                ],
+            )
+            .await;
+        match res {
+            Ok(rows) if !rows.is_empty() => rows[0].get(0),
+            Ok(_) => 1,
+            Err(e) => {
+                eprintln!("TruthSync Order Error: No se pudo escribir en PostgreSQL: {}", e);
+                state.next_order_id.fetch_add(1, Ordering::SeqCst)
+            }
+        }
+    } else {
+        state.next_order_id.fetch_add(1, Ordering::SeqCst)
+    };
+
+    let record = OrderRecord {
+        id: new_id,
+        tenant_id: tenant_id.to_string(),
+        timestamp: now,
+        customer_name: payload.customer_name.clone(),
+        customer_email: payload.customer_email.clone(),
+        items: payload.items.clone(),
+        total_amount: payload.total_amount,
+        status: "Procesando".to_string(),
+        prev_signature: prev_signature.clone(),
+        signature: signature.clone(),
+    };
+
+    if state.pg_client.is_none() {
+        let mut guard = state.memory_orders.write().await;
+        guard
+            .entry(tenant_id.to_string())
+            .or_default()
+            .push(record.clone());
+    }
+
+    log_state_transition(
+        state,
+        tenant_id,
+        &format!("order:{}", new_id),
+        "NEW",
+        "Procesando",
+    )
+    .await;
+
+    let order_msg = serde_json::json!({
+        "type": "order",
+        "tenant_id": tenant_id,
+        "id": new_id,
+        "customer_name": payload.customer_name,
+        "total_amount": payload.total_amount,
+        "prev_signature": prev_signature,
+        "signature": signature,
+    });
+    let _ = state.tx.send(TenantBroadcastEvent {
+        tenant_id: tenant_id.to_string(),
+        payload: order_msg,
+    });
+
+    record
+}
+
+async fn update_tenant_order_status(
+    state: &AppState,
+    tenant_id: &str,
+    order_id: i32,
+    new_status: &str,
+) -> Option<(String, String)> {
+    let old_status: String;
+    let prev_sig: String;
+    let signature: String;
+
+    if let Some(ref pg) = state.pg_client {
+        let existing = pg
+            .query_opt(
+                "SELECT status, signature FROM truthsync_orders WHERE id = $1 AND tenant_id = $2",
+                &[&order_id, &tenant_id],
+            )
+            .await
+            .ok()
+            .flatten();
+
+        let Some(row) = existing else {
+            return None;
+        };
+        old_status = row.get(0);
+        prev_sig = row.get(1);
+        signature = compute_order_status_signature(&prev_sig, tenant_id, order_id, new_status);
+
+        let res = pg
+            .execute(
+                "UPDATE truthsync_orders SET status = $1, prev_signature = $2, signature = $3 WHERE id = $4 AND tenant_id = $5",
+                &[&new_status, &prev_sig, &signature, &order_id, &tenant_id],
+            )
+            .await;
+
+        match res {
+            Ok(rows) if rows > 0 => {}
+            _ => return None,
+        }
+    } else {
+        let mut guard = state.memory_orders.write().await;
+        let orders = guard.get_mut(tenant_id)?;
+        let order = orders.iter_mut().find(|o| o.id == order_id)?;
+        old_status = order.status.clone();
+        prev_sig = order.signature.clone();
+        signature = compute_order_status_signature(&prev_sig, tenant_id, order_id, new_status);
+        order.status = new_status.to_string();
+        order.prev_signature = prev_sig.clone();
+        order.signature = signature.clone();
+    }
+
+    println!(
+        "TruthSync Delivery Ledger [{}]: Actualizando pedido #{} a {} (Firma: {})",
+        tenant_id, order_id, new_status, signature
+    );
+
+    log_state_transition(
+        state,
+        tenant_id,
+        &format!("order:{}", order_id),
+        &old_status,
+        new_status,
+    )
+    .await;
+
+    let update_msg = serde_json::json!({
+        "type": "order_status_update",
+        "tenant_id": tenant_id,
+        "order_id": order_id,
+        "new_status": new_status,
+        "prev_signature": prev_sig,
+        "signature": signature,
+    });
+    let _ = state.tx.send(TenantBroadcastEvent {
+        tenant_id: tenant_id.to_string(),
+        payload: update_msg,
+    });
+
+    Some((prev_sig, signature))
+}
+
+async fn fetch_tenant_ledger(state: &AppState, tenant_id: &str) -> Vec<LedgerRecord> {
+    if let Some(ref pg) = state.pg_client {
+        let mut entries = Vec::new();
+        let rows = pg
+            .query(
+                "SELECT id, tenant_id, timestamp::text, cell_id, state_from, state_to, prev_signature, signature
+                 FROM truthsync_ledger WHERE tenant_id = $1 ORDER BY id ASC",
+                &[&tenant_id],
+            )
+            .await;
+        if let Ok(rows_list) = rows {
+            for row in rows_list {
+                entries.push(LedgerRecord {
+                    id: row.get(0),
+                    tenant_id: row.get(1),
+                    timestamp: row.get(2),
+                    cell_id: row.get(3),
+                    state_from: row.get(4),
+                    state_to: row.get(5),
+                    prev_signature: row.get(6),
+                    signature: row.get(7),
+                });
+            }
+        }
+        entries
+    } else {
+        let guard = state.memory_ledger.read().await;
+        guard.get(tenant_id).cloned().unwrap_or_default()
+    }
+}
+
+// Escribir en el ledger inmutable de TruthSync encadenado por organización
+async fn log_state_transition(
+    state: &AppState,
+    tenant_id: &str,
+    cell_id: &str,
+    from: &str,
+    to: &str,
+) {
+    let prev_signature = if let Some(ref pg) = state.pg_client {
+        pg.query_opt(
+            "SELECT signature FROM truthsync_ledger WHERE tenant_id = $1 ORDER BY id DESC LIMIT 1",
+            &[&tenant_id],
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|row| row.get::<_, String>(0))
+        .unwrap_or_else(|| GENESIS_SIGNATURE.to_string())
+    } else {
+        let guard = state.memory_ledger.read().await;
+        guard
+            .get(tenant_id)
+            .and_then(|v| v.last())
+            .map(|e| e.signature.clone())
+            .unwrap_or_else(|| GENESIS_SIGNATURE.to_string())
+    };
+
+    let signature = compute_ledger_signature(&prev_signature, tenant_id, cell_id, from, to);
+    println!(
+        "TruthSync Ledger [{}]: Registrando cambio {} -> {} (Firma: {})",
+        tenant_id, from, to, signature
+    );
+
+    if let Some(ref pg) = state.pg_client {
+        let res = pg
+            .execute(
+                "INSERT INTO truthsync_ledger (tenant_id, cell_id, state_from, state_to, prev_signature, signature)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &tenant_id,
+                    &cell_id,
+                    &from,
+                    &to,
+                    &prev_signature,
+                    &signature,
+                ],
+            )
+            .await;
+        if let Err(e) = res {
+            eprintln!("TruthSync Error: No se pudo escribir en PostgreSQL: {}", e);
+        }
+    } else {
+        let id = state.next_ledger_id.fetch_add(1, Ordering::SeqCst);
+        let entry = LedgerRecord {
+            id,
+            tenant_id: tenant_id.to_string(),
+            timestamp: current_utc_timestamp(),
+            cell_id: cell_id.to_string(),
+            state_from: from.to_string(),
+            state_to: to.to_string(),
+            prev_signature,
+            signature,
+        };
+        let mut guard = state.memory_ledger.write().await;
+        guard.entry(tenant_id.to_string()).or_default().push(entry);
+    }
 }
 
 const MAX_TELEMETRY_FRAME_BYTES: usize = 4096;
 
 // Cada muestra de telemetría ocupa una línea JSON terminada en '\n'.
-async fn handle_node_connection(socket: TcpStream, addr: std::net::SocketAddr, state: Arc<AppState>) {
+async fn handle_node_connection(
+    socket: TcpStream,
+    addr: std::net::SocketAddr,
+    state: Arc<AppState>,
+) {
     println!("TCP Listener: Nodo conectado desde {}", addr);
     let mut reader = BufReader::new(socket);
     let mut frame = Vec::new();
@@ -394,32 +1100,59 @@ async fn handle_node_connection(socket: TcpStream, addr: std::net::SocketAddr, s
                     }
                 };
 
-                // Procesar telemetría recibida y aplicar reglas MIP/Yatra.
-                let mut chamber = state.chamber.write().await;
-                chamber.cell_id = telemetry.cell_id.clone();
-                chamber.temp_raw = telemetry.temp_raw;
-                chamber.hum_raw = telemetry.hum_raw;
-                chamber.co2_raw = telemetry.co2_raw;
-                chamber.diff_press_raw = telemetry.diff_press_raw;
+                let tenant_id = telemetry
+                    .tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && is_valid_tenant_id(s))
+                    .unwrap_or(&state.default_tenant_id)
+                    .to_string();
 
-                // Regla de control de CO2 (umbral de 800 ppm).
-                let co2_ppm = telemetry.co2_raw / 216000;
-                chamber.extractor_active = co2_ppm > 800;
+                let mut transition_to_log: Option<(String, String)> = None;
+                let snapshot = {
+                    let mut chambers = state.chambers.write().await;
+                    let chamber = chambers
+                        .entry(tenant_id.clone())
+                        .or_insert_with(|| ChamberState::for_tenant(&tenant_id));
 
-                // Regla de control de presión diferencial (prevención de Trichoderma).
-                if telemetry.diff_press_raw < 500
-                    && chamber.current_state != "CONTAMINACION_ALERTA"
-                    && chamber.current_state != "SANITIZACION"
-                {
-                    let old_state = chamber.current_state.clone();
-                    chamber.current_state = "CONTAMINACION_ALERTA".to_string();
-                    chamber.damper_closed = true;
-                    println!("MIP ALERT: ¡Pérdida de flujo de aire detectada! Hermetización activa. Transición: {} -> CONTAMINACION_ALERTA", old_state);
-                    log_state_transition(&state, &chamber.cell_id, &old_state, "CONTAMINACION_ALERTA").await;
+                    chamber.cell_id = telemetry.cell_id.clone();
+                    chamber.temp_raw = telemetry.temp_raw;
+                    chamber.hum_raw = telemetry.hum_raw;
+                    chamber.co2_raw = telemetry.co2_raw;
+                    chamber.diff_press_raw = telemetry.diff_press_raw;
+
+                    let co2_ppm = telemetry.co2_raw / 216000;
+                    chamber.extractor_active = co2_ppm > 800;
+
+                    if telemetry.diff_press_raw < 500
+                        && chamber.current_state != "CONTAMINACION_ALERTA"
+                        && chamber.current_state != "SANITIZACION"
+                    {
+                        let old_state = chamber.current_state.clone();
+                        chamber.current_state = "CONTAMINACION_ALERTA".to_string();
+                        chamber.damper_closed = true;
+                        println!("MIP ALERT [{}]: ¡Pérdida de flujo de aire detectada! Hermetización activa. Transición: {} -> CONTAMINACION_ALERTA", tenant_id, old_state);
+                        transition_to_log = Some((chamber.cell_id.clone(), old_state));
+                    }
+
+                    chamber.clone()
+                };
+
+                if let Some((cell_id, old_state)) = transition_to_log {
+                    log_state_transition(
+                        &state,
+                        &tenant_id,
+                        &cell_id,
+                        &old_state,
+                        "CONTAMINACION_ALERTA",
+                    )
+                    .await;
                 }
 
-                // Transmitir actualización al canal WebSocket.
-                let _ = state.tx.send(serde_json::to_value(chamber.clone()).unwrap());
+                let _ = state.tx.send(TenantBroadcastEvent {
+                    tenant_id,
+                    payload: serde_json::to_value(snapshot).unwrap(),
+                });
             }
             Err(error) => {
                 eprintln!("TCP Listener Error desde {}: {}", addr, error);
@@ -470,6 +1203,101 @@ fn parse_telemetry_frame(frame: &[u8]) -> Result<TelemetryPayload, serde_json::E
     serde_json::from_slice(frame)
 }
 
+// Manejador del canal de WebSockets aislado por tenant_id
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_websocket(socket, state, auth))
+}
+
+async fn handle_websocket(mut socket: WebSocket, state: Arc<AppState>, auth: AuthContext) {
+    let tenant_id = auth.tenant_id.clone();
+    println!(
+        "WebSocket: Cliente del Dashboard conectado (tenant={}, user={}).",
+        tenant_id, auth.user_id
+    );
+
+    let current_chamber = {
+        let mut chambers = state.chambers.write().await;
+        chambers
+            .entry(tenant_id.clone())
+            .or_insert_with(|| ChamberState::for_tenant(&tenant_id))
+            .clone()
+    };
+    if let Ok(json) = serde_json::to_string(&current_chamber) {
+        let _ = socket.send(Message::Text(json)).await;
+    }
+
+    let mut rx = state.tx.subscribe();
+
+    loop {
+        tokio::select! {
+            Ok(event) = rx.recv() => {
+                // Aislamiento estricto por tenant_id en WebSocket
+                if event.tenant_id == tenant_id {
+                    if let Ok(json) = serde_json::to_string(&event.payload) {
+                        if socket.send(Message::Text(json)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Some(result) = socket.recv() => {
+                match result {
+                    Ok(Message::Text(text)) => {
+                        if let Ok(action) = serde_json::from_str::<DashboardAction>(&text) {
+                            let mut transition_to_log: Option<(String, String, String)> = None;
+                            let snapshot = {
+                                let mut chambers = state.chambers.write().await;
+                                let chamber = chambers
+                                    .entry(tenant_id.clone())
+                                    .or_insert_with(|| ChamberState::for_tenant(&tenant_id));
+                                let old_state = chamber.current_state.clone();
+
+                                if action.action == "next_state" {
+                                    if chamber.current_state == "CONTAMINACION_ALERTA" {
+                                        chamber.current_state = "PREPARACION".to_string();
+                                        chamber.damper_closed = false;
+                                        transition_to_log = Some((chamber.cell_id.clone(), old_state, "PREPARACION".to_string()));
+                                    } else {
+                                        let order = [
+                                            "PREPARACION", "INCUBACION", "INDUCCION", "FRUCTIFICACION", "COSECHA", "SANITIZACION"
+                                        ];
+                                        if let Some(idx) = order.iter().position(|&x| x == chamber.current_state) {
+                                            let next_idx = (idx + 1) % order.len();
+                                            let next_state = order[next_idx].to_string();
+                                            chamber.current_state = next_state.clone();
+                                            transition_to_log = Some((chamber.cell_id.clone(), old_state, next_state));
+                                        }
+                                    }
+                                } else if action.action == "trigger_alert" && chamber.current_state != "CONTAMINACION_ALERTA" {
+                                    chamber.current_state = "CONTAMINACION_ALERTA".to_string();
+                                    chamber.damper_closed = true;
+                                    transition_to_log = Some((chamber.cell_id.clone(), old_state, "CONTAMINACION_ALERTA".to_string()));
+                                }
+                                chamber.clone()
+                            };
+
+                            if let Some((cell_id, old_state, next_state)) = transition_to_log {
+                                log_state_transition(&state, &tenant_id, &cell_id, &old_state, &next_state).await;
+                            }
+
+                            let _ = state.tx.send(TenantBroadcastEvent {
+                                tenant_id: tenant_id.clone(),
+                                payload: serde_json::to_value(snapshot).unwrap(),
+                            });
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    println!("WebSocket: Cliente del Dashboard desconectado (tenant={}).", tenant_id);
+}
+
 #[cfg(test)]
 mod telemetry_tests {
     use super::{parse_telemetry_frame, read_bounded_line, MAX_TELEMETRY_FRAME_BYTES};
@@ -518,31 +1346,116 @@ mod telemetry_tests {
 }
 
 #[cfg(test)]
-mod orders_auth_tests {
-    use super::{build_app, constant_time_eq, parse_orders_api_token, resolve_tcp_bind_addr, AppState, ChamberState};
-    use std::sync::Arc;
+mod saas_auth_and_tenant_tests {
+    use super::{build_app, resolve_tcp_bind_addr, AppState, ChamberState, DEFAULT_TENANT_ID};
+    use crate::auth::{
+        constant_time_eq, parse_jwt_public_key, parse_non_empty_env, JwtClaims, DEFAULT_JWT_ISSUER,
+    };
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use std::collections::HashMap;
+    use std::sync::{atomic::AtomicI32, Arc};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{broadcast, RwLock};
 
-    fn test_state(orders_api_token: Option<&str>) -> Arc<AppState> {
-        let (tx, _) = broadcast::channel(16);
+    // TEST-ONLY RSA-2048 KEYPAIR FOR UNIT TESTS (never used in production)
+    const TEST_RSA_PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDP9bA3uZjgn9Mt
+kI6/fxRtk77aGhtSt+gsj6GSuSnaN6sosKR333NVgAM5k4zWQe5NxVDDpI8s5h4Z
+MGoPl2BKoQWP2m1nJgqdlnLc3H/1HqQmefJckV4I9a0pfKtP1ihzpGc5m9k7FRSe
+Mts9QKNyYrz0opUSAeg65Zq8BgRmK5+VGmya58i0peydXfegWAj+97fUI4VaUikr
+coNtvz1Pxu54cD3FsNq6eOtgz4gbQyX7/J3caDSVSwd3neBGUEGLgkIzmYMwO0hP
+jP8YqOh7S0ieE2DsPBLpVEVfra73qJh6CS2GrPESHGpCu9TaU67lTtBf/oK8Wzz5
+qn1kuaMXAgMBAAECggEANTWPW4q874hlT6zDoYLB9tGNTR/N6unMWY58kF6ZM1D4
+Fcawpk1BpNhGuvYiXHXtI+//HLffvGS6wcYt9QRN6nptwmNoh7Jnl++1PwaaJN0s
+sf2UwhOdxFwb7NgNuzU4D3K6yLY0LFZV+q5Xg0IlL/DMmSl6S+u6AEvcPgyqFnvP
+2V4PHNX20YodR5eAIqAAEwT91aMSzEEH+RGzzj+XT8PxnME7mUVu/8bEPBjFAwKq
+xrtmlvQOuNjxsnziduvjVynnxVTKd9V2n5o4HulCZ92U1b8zE1yxqK33HHTrX0Bc
+L4/Et2iH/S3Z0ouIMwPQrFVP+QT7vMzNHRV1+iS1MQKBgQDpo0dbiOUkUjBfrRRV
+bc9KzfYuJuL5A0NKgYFWvZM8ULklZUTFS+Fm45xRuOEqnXuy71tU2/XcQIm8NdAi
+/yNXms+ZxRUfo5VsdDFdVaw0AaAOHBTBR/Fn/VfNMj0T7cC82WEq4AKqoN3IqP5x
+lsJZb1tKx4TRx2Ky4XgY/U4gEQKBgQDj3TsnzdnS/mzOM2FuUbTr+dySWKcsDjU5
+VNPTgiTxLqLlujxjbEaiulL8X2gP7KqLjdB2SPoClFDFGg42IeGPmT8RJHzlXjkL
+wVSg8WJwBHOAgC1nTn8IPdgvA0+WGOjKRzOeyemG2XUt4WGP9OAL0cfiiMoa0dV7
+EPGrAs84pwKBgQCXIUhyXH4k3YlvCk2B6VNSxyH8vqjJfSPVGSqqCl0ogesR1o0C
+ts/qN0eR0W7Nmys+FvjUTqiePZ0bAxBM4w9ghsLNbB/65F0u14ZrIpUO2xJGrkF6
+uWfd5ZIbKOk7b+rh/heNnXP8Haz5NN/KaEP1iEPcfm1bKYedwJ1oRMp5kQKBgGq5
+CGbZNCdtgLqHOB/6ZtmLOnLU0N+CfA0xHNFYiELqC+O6+WO7p825pPqNGOk0eKBK
+OJPeFDK3EqluTa+u6L1gEjjONS0cl21ZDHEg/XDntM0/u4RCMJ9EkAdc7p6nZgiv
+lo7NlPHS0d4+THqnP3RpucvxM2+iTfGI+xeUhkfLAoGAFkNbdn1euam7Mprqfkf4
+UQhEgSECihHFv8xOSgnuRu4BMRt9K45GNgxnXqZQu9jeooiCv+RG78PgOtcsQSa1
+dfPWRzITy3I2eJmJAiR85X5YStfXZa/Dr9SMIJvhUqw9ifXxOOO4bk2niLukhmsc
+1VXtFBm0pVsBa77Q+pVNuCQ=
+-----END PRIVATE KEY-----";
+
+    const TEST_RSA_PUBLIC_PEM: &str = "-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAz/WwN7mY4J/TLZCOv38U
+bZO+2hobUrfoLI+hkrkp2jerKLCkd99zVYADOZOM1kHuTcVQw6SPLOYeGTBqD5dg
+SqEFj9ptZyYKnZZy3Nx/9R6kJnnyXJFeCPWtKXyrT9Yoc6RnOZvZOxUUnjLbPUCj
+cmK89KKVEgHoOuWavAYEZiuflRpsmufItKXsnV33oFgI/ve31COFWlIpK3KDbb89
+T8bueHA9xbDaunjrYM+IG0Ml+/yd3Gg0lUsHd53gRlBBi4JCM5mDMDtIT4z/GKjo
+e0tInhNg7DwS6VRFX62u96iYegkthqzxEhxqQrvU2lOu5U7QX/6CvFs8+ap9ZLmj
+FwIDAQAB
+-----END PUBLIC KEY-----";
+
+    fn now_secs() -> usize {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as usize
+    }
+
+    fn sign_test_jwt(claims: &JwtClaims) -> String {
+        let key = EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM.as_bytes()).unwrap();
+        encode(&Header::new(Algorithm::RS256), claims, &key).unwrap()
+    }
+
+    fn test_claims(tenant_id: Option<&str>, role: &str, profile: Option<&str>) -> JwtClaims {
+        let now = now_secs();
+        JwtClaims {
+            sub: "user-123".to_string(),
+            role: role.to_string(),
+            tenant_id: tenant_id.map(str::to_string),
+            principal_id: Some("user-123".to_string()),
+            principal_type: Some("human".to_string()),
+            profile: profile.map(str::to_string),
+            email: Some("operador@micelia.cl".to_string()),
+            session_id: Some("sess-1".to_string()),
+            token_type: Some("session".to_string()),
+            exp: now + 3600,
+            iat: Some(now),
+            iss: Some(DEFAULT_JWT_ISSUER.to_string()),
+        }
+    }
+
+    fn test_state(orders_api_token: Option<&str>, jwt_public_pem: Option<&str>) -> Arc<AppState> {
+        let (tx, _) = broadcast::channel(32);
+        let mut chambers = HashMap::new();
+        chambers.insert(
+            DEFAULT_TENANT_ID.to_string(),
+            ChamberState::for_tenant(DEFAULT_TENANT_ID),
+        );
         Arc::new(AppState {
-            chamber: RwLock::new(ChamberState::default()),
+            chambers: RwLock::new(chambers),
             tx,
             pg_client: None,
             redis_client: None,
             orders_api_token: orders_api_token.map(str::to_string),
+            jwt_decoding_key: parse_jwt_public_key(jwt_public_pem.map(str::to_string)),
+            jwt_issuer: DEFAULT_JWT_ISSUER.to_string(),
+            default_tenant_id: DEFAULT_TENANT_ID.to_string(),
+            memory_orders: RwLock::new(HashMap::new()),
+            memory_ledger: RwLock::new(HashMap::new()),
+            next_order_id: AtomicI32::new(1),
+            next_ledger_id: AtomicI32::new(1),
         })
     }
 
-    async fn send_http_request(
-        orders_api_token: Option<&str>,
-        raw_request: &str,
-    ) -> (u16, String) {
+    async fn send_http(state: Arc<AppState>, raw_request: &str) -> (u16, String) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_app(test_state(orders_api_token), ".".to_string());
+        let app = build_app(state, ".".to_string());
 
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -566,116 +1479,10 @@ mod orders_auth_tests {
         (status_code, text)
     }
 
-    #[test]
-    fn constant_time_eq_handles_equal_and_unequal_slices() {
-        assert!(constant_time_eq(b"secret-token", b"secret-token"));
-        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
-        assert!(!constant_time_eq(b"secret-token", b"short"));
-        assert!(!constant_time_eq(b"", b"nonempty"));
-    }
-
-    #[test]
-    fn parse_orders_api_token_rejects_empty_and_whitespace() {
-        assert_eq!(parse_orders_api_token(None), None);
-        assert_eq!(parse_orders_api_token(Some("".to_string())), None);
-        assert_eq!(parse_orders_api_token(Some("   \n\t ".to_string())), None);
-        assert_eq!(
-            parse_orders_api_token(Some("  token-123 \n".to_string())),
-            Some("token-123".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn orders_api_fails_closed_when_token_is_not_configured() {
-        let (status_get, _) = send_http_request(
-            None,
-            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer any-token\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(status_get, 401);
-
-        let body = r#"{"customer_name":"Test","customer_email":"t@example.com","items":"Ostra","total_amount":4500}"#;
-        let post_req = format!(
-            "POST /api/orders HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let (status_post, _) = send_http_request(None, &post_req).await;
-        assert_eq!(status_post, 401);
-
-        let put_body = r#"{"order_id":1,"new_status":"Entregado"}"#;
-        let put_req = format!(
-            "PUT /api/orders/status HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            put_body.len(),
-            put_body
-        );
-        let (status_put, _) = send_http_request(None, &put_req).await;
-        assert_eq!(status_put, 401);
-    }
-
-    #[tokio::test]
-    async fn orders_api_rejects_missing_and_invalid_tokens() {
-        let (status_missing, _) = send_http_request(
-            Some("expected-test-token"),
-            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(status_missing, 401);
-
-        let (status_invalid_bearer, _) = send_http_request(
-            Some("expected-test-token"),
-            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(status_invalid_bearer, 401);
-
-        let (status_invalid_apikey, _) = send_http_request(
-            Some("expected-test-token"),
-            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nX-API-Key: wrong-token\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(status_invalid_apikey, 401);
-    }
-
-    #[tokio::test]
-    async fn orders_api_accepts_valid_bearer_and_api_key_tokens() {
-        let (status_get, body_get) = send_http_request(
-            Some("expected-test-token"),
-            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer expected-test-token\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(status_get, 200);
-        assert!(body_get.contains("mock_initial_order_signature_12345"));
-
-        let post_body = r#"{"customer_name":"Test","customer_email":"t@example.com","items":"Ostra","total_amount":4500}"#;
-        let post_req = format!(
-            "POST /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer expected-test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            post_body.len(),
-            post_body
-        );
-        let (status_post, body_post) = send_http_request(Some("expected-test-token"), &post_req).await;
-        assert_eq!(status_post, 200);
-        assert!(body_post.contains("\"status\":\"success\""));
-
-        let put_body = r#"{"order_id":1,"new_status":"Entregado"}"#;
-        let put_req = format!(
-            "PUT /api/orders/status HTTP/1.1\r\nHost: localhost\r\nX-API-Key: expected-test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            put_body.len(),
-            put_body
-        );
-        let (status_put, body_put) = send_http_request(Some("expected-test-token"), &put_req).await;
-        assert_eq!(status_put, 200);
-        assert!(body_put.contains("\"status\":\"success\""));
-    }
-
-    async fn send_ws_handshake(
-        orders_api_token: Option<&str>,
-        path_and_query: &str,
-        extra_headers: &str,
-    ) -> (u16, String) {
+    async fn send_ws(state: Arc<AppState>, path_and_query: &str, extra_headers: &str) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_app(test_state(orders_api_token), ".".to_string());
+        let app = build_app(state, ".".to_string());
 
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -703,361 +1510,286 @@ mod orders_auth_tests {
         }
         server.abort();
 
-        let text = String::from_utf8_lossy(&buf).to_string();
-        let status_code = text
-            .lines()
+        let text = String::from_utf8_lossy(&buf);
+        text.lines()
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse::<u16>().ok())
-            .expect("valid HTTP status line");
-        (status_code, text)
+            .expect("valid WS status line")
     }
 
     #[test]
-    fn resolve_tcp_bind_addr_defaults_to_loopback() {
+    fn constant_time_eq_and_helpers_work() {
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"secret-token", b"short"));
+        assert_eq!(parse_non_empty_env(Some("  \n ".to_string())), None);
         assert_eq!(resolve_tcp_bind_addr(None, 4000), "127.0.0.1:4000");
-        assert_eq!(resolve_tcp_bind_addr(Some("  \n".to_string()), 4000), "127.0.0.1:4000");
-        assert_eq!(resolve_tcp_bind_addr(Some(" 10.0.0.5 ".to_string()), 4000), "10.0.0.5:4000");
     }
 
     #[tokio::test]
-    async fn ws_fails_closed_when_token_is_not_configured() {
-        let (status_header, _) = send_ws_handshake(
-            None,
-            "/ws",
-            "Authorization: Bearer any-token\r\n",
+    async fn health_endpoint_returns_ok_json() {
+        let state = test_state(None, None);
+        let (status, body) = send_http(
+            state,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
         .await;
-        assert_eq!(status_header, 401);
-
-        let (status_query, _) = send_ws_handshake(None, "/ws?token=any-token", "").await;
-        assert_eq!(status_query, 401);
+        assert_eq!(status, 200);
+        assert!(body.contains("\"status\":\"ok\""));
+        assert!(body.contains("\"service\":\"micelia-cortex\""));
     }
 
     #[tokio::test]
-    async fn ws_rejects_missing_and_invalid_tokens() {
-        let (status_missing, _) = send_ws_handshake(Some("expected-test-token"), "/ws", "").await;
-        assert_eq!(status_missing, 401);
-
-        let (status_invalid_query, _) =
-            send_ws_handshake(Some("expected-test-token"), "/ws?token=wrong-token", "").await;
-        assert_eq!(status_invalid_query, 401);
-
-        let (status_invalid_bearer, _) = send_ws_handshake(
-            Some("expected-test-token"),
-            "/ws",
-            "Authorization: Bearer wrong-token\r\n",
-        )
-        .await;
-        assert_eq!(status_invalid_bearer, 401);
-
-        let (status_invalid_apikey, _) = send_ws_handshake(
-            Some("expected-test-token"),
-            "/ws",
-            "X-API-Key: wrong-token\r\n",
-        )
-        .await;
-        assert_eq!(status_invalid_apikey, 401);
+    async fn rs256_jwt_fails_closed_when_public_key_not_configured() {
+        let state = test_state(Some("m2m-secret"), None);
+        let jwt = sign_test_jwt(&test_claims(Some("micelia"), "client", Some("client")));
+        let req = format!(
+            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            jwt
+        );
+        let (status, _) = send_http(state, &req).await;
+        assert_eq!(status, 401);
     }
 
     #[tokio::test]
-    async fn ws_accepts_valid_token_and_upgrades_to_websocket() {
-        let (status_bearer, _) = send_ws_handshake(
-            Some("expected-test-token"),
-            "/ws",
-            "Authorization: Bearer expected-test-token\r\n",
+    async fn rs256_jwt_rejects_expired_wrong_issuer_and_non_session_tokens() {
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+
+        let mut expired = test_claims(Some("micelia"), "client", Some("client"));
+        expired.exp = now_secs().saturating_sub(120);
+        let (status_exp, _) = send_http(
+            state.clone(),
+            &format!(
+                "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                sign_test_jwt(&expired)
+            ),
         )
         .await;
-        assert_eq!(status_bearer, 101);
+        assert_eq!(status_exp, 401);
 
-        let (status_apikey, _) = send_ws_handshake(
-            Some("expected-test-token"),
-            "/ws",
-            "X-API-Key: expected-test-token\r\n",
+        let mut wrong_iss = test_claims(Some("micelia"), "client", Some("client"));
+        wrong_iss.iss = Some("urn:attacker:auth".to_string());
+        let (status_iss, _) = send_http(
+            state.clone(),
+            &format!(
+                "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                sign_test_jwt(&wrong_iss)
+            ),
         )
         .await;
-        assert_eq!(status_apikey, 101);
+        assert_eq!(status_iss, 401);
 
-        let (status_query, _) = send_ws_handshake(
-            Some("expected-test-token"),
-            "/ws?token=expected-test-token",
-            "",
+        let mut mfa_pending = test_claims(Some("micelia"), "client", Some("client"));
+        mfa_pending.token_type = Some("mfa-pending".to_string());
+        let (status_type, _) = send_http(
+            state,
+            &format!(
+                "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                sign_test_jwt(&mfa_pending)
+            ),
         )
         .await;
-        assert_eq!(status_query, 101);
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct OrderPayload {
-    customer_name: String,
-    customer_email: String,
-    items: String,
-    total_amount: i32,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct OrderStatusPayload {
-    order_id: i32,
-    new_status: String,
-}
-
-// Obtener todas las órdenes registradas
-async fn get_orders(
-    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let mut orders = Vec::new();
-
-    if let Some(ref pg) = state.pg_client {
-        let rows = pg.query(
-            "SELECT id, timestamp::text, customer_name, customer_email, items, total_amount, status, signature FROM truthsync_orders ORDER BY id DESC",
-            &[]
-        ).await;
-        if let Ok(rows_list) = rows {
-            for row in rows_list {
-                let id: i32 = row.get(0);
-                let timestamp: String = row.get(1);
-                let customer_name: String = row.get(2);
-                let customer_email: String = row.get(3);
-                let items: String = row.get(4);
-                let total_amount: i32 = row.get(5);
-                let status: String = row.get(6);
-                let signature: String = row.get(7);
-
-                orders.push(serde_json::json!({
-                    "id": id,
-                    "timestamp": timestamp,
-                    "customer_name": customer_name,
-                    "customer_email": customer_email,
-                    "items": items,
-                    "total_amount": total_amount,
-                    "status": status,
-                    "signature": signature
-                }));
-            }
-        }
-    } else {
-        // En desarrollo local sin Postgres, retornamos una de prueba
-        orders.push(serde_json::json!({
-            "id": 1,
-            "timestamp": "2026-07-16 00:00:00",
-            "customer_name": "María González",
-            "customer_email": "maria@ejemplo.com",
-            "items": "Hongo Ostra Fresco 500g x1 (Despacho: Prat 123)",
-            "total_amount": 4500,
-            "status": "Procesando",
-            "signature": "sha256:mock_initial_order_signature_12345"
-        }));
+        assert_eq!(status_type, 401);
     }
 
-    axum::Json(orders)
-}
+    #[tokio::test]
+    async fn cross_tenant_header_or_body_is_rejected_with_403() {
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+        let jwt_micelia = sign_test_jwt(&test_claims(Some("micelia"), "client", Some("employee")));
 
-// Manejador para crear un nuevo pedido
-async fn create_order(
-    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    Json(payload): Json<OrderPayload>,
-) -> impl IntoResponse {
-    let order_data = format!("{}{}{}", payload.customer_email, payload.items, payload.total_amount);
-    let signature = format!("sha256:{}", zmij::sha256(order_data));
-    
-    println!("TruthSync Order Ledger: Registrando pedido de {} (Firma: {})", payload.customer_name, signature);
+        // Header X-Tenant-Id distinto al claim tenantId -> 403
+        let (status_hdr, body_hdr) = send_http(
+            state.clone(),
+            &format!(
+                "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nX-Tenant-Id: impacta\r\nConnection: close\r\n\r\n",
+                jwt_micelia
+            ),
+        )
+        .await;
+        assert_eq!(status_hdr, 403);
+        assert!(body_hdr.contains("cross_tenant_denied"));
 
-    let mut new_id = 1;
-
-    if let Some(ref pg) = state.pg_client {
-        let res = pg.query(
-            "INSERT INTO truthsync_orders (customer_name, customer_email, items, total_amount, signature) VALUES ($1, $2, $3, $4, $5) RETURNING id",
-            &[
-                &payload.customer_name,
-                &payload.customer_email,
-                &payload.items,
-                &payload.total_amount,
-                &signature,
-            ]
-        ).await;
-        match res {
-            Ok(rows) => {
-                if !rows.is_empty() {
-                    new_id = rows[0].get(0);
-                }
-            }
-            Err(e) => {
-                eprintln!("TruthSync Order Error: No se pudo escribir en PostgreSQL: {}", e);
-            }
-        }
-    } else {
-        // Generar un ID local mock basado en la hora del sistema para evitar colisiones locales
-        new_id = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() % 10000) as i32;
+        // Body tenant_id distinto al claim tenantId -> 403
+        let payload = r#"{"tenant_id":"impacta","customer_name":"Test","customer_email":"t@example.com","items":"Ostra","total_amount":4500}"#;
+        let (status_body, _) = send_http(
+            state,
+            &format!(
+                "POST /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                jwt_micelia,
+                payload.len(),
+                payload
+            ),
+        )
+        .await;
+        assert_eq!(status_body, 403);
     }
 
-    // Broadcast del evento del pedido a todos los dashboards conectados por WS
-    let order_msg = serde_json::json!({
-        "type": "order",
-        "id": new_id,
-        "customer_name": payload.customer_name,
-        "total_amount": payload.total_amount,
-        "signature": signature
-    });
-    let _ = state.tx.send(order_msg);
+    #[tokio::test]
+    async fn m2m_orders_api_token_requires_explicit_tenant_id_and_never_bypasses() {
+        let state = test_state(Some("m2m-secret"), Some(TEST_RSA_PUBLIC_PEM));
 
-    axum::Json(serde_json::json!({
-        "status": "success",
-        "id": new_id,
-        "signature": signature
-    }))
-}
+        // Sin X-Tenant-Id -> rechazado (400)
+        let (status_no_tenant, _) = send_http(
+            state.clone(),
+            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nX-API-Key: m2m-secret\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_no_tenant, 400);
 
-// Manejador para actualizar el estado de despacho de un pedido
-async fn update_order_status(
-    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    Json(payload): Json<OrderStatusPayload>,
-) -> impl IntoResponse {
-    let order_data = format!("{}{}", payload.order_id, payload.new_status);
-    let signature = format!("sha256:{}", zmij::sha256(order_data));
-    
-    println!("TruthSync Delivery Ledger: Actualizando pedido #{} a {} (Firma: {})", payload.order_id, payload.new_status, signature);
-
-    let mut update_ok = false;
-
-    if let Some(ref pg) = state.pg_client {
-        let res = pg.execute(
-            "UPDATE truthsync_orders SET status = $1, signature = $2 WHERE id = $3",
-            &[&payload.new_status, &signature, &payload.order_id]
-        ).await;
-        match res {
-            Ok(rows) => {
-                if rows > 0 {
-                    update_ok = true;
-                }
-            }
-            Err(e) => {
-                eprintln!("TruthSync Update Error: No se pudo escribir en PostgreSQL: {}", e);
-            }
-        }
-    } else {
-        // En desarrollo local sin Postgres, simulamos que siempre tiene éxito
-        update_ok = true;
+        // Con X-Tenant-Id -> autorizado y acotado a ese tenant
+        let (status_ok, body_ok) = send_http(
+            state,
+            "GET /api/auth/session HTTP/1.1\r\nHost: localhost\r\nX-API-Key: m2m-secret\r\nX-Tenant-Id: laespiguita\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_ok, 200);
+        assert!(body_ok.contains("\"tenant_id\":\"laespiguita\""));
+        assert!(body_ok.contains("\"is_machine\":true"));
     }
 
-    if update_ok {
-        // Broadcast de la actualización a todos por WebSocket
-        let update_msg = serde_json::json!({
-            "type": "order_status_update",
-            "order_id": payload.order_id,
-            "new_status": payload.new_status,
-            "signature": signature
-        });
-        let _ = state.tx.send(update_msg);
+    #[tokio::test]
+    async fn orders_and_truthsync_are_strictly_isolated_and_chained_per_tenant() {
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+        let jwt_a = sign_test_jwt(&test_claims(Some("micelia"), "client", Some("employee")));
+        let jwt_b = sign_test_jwt(&test_claims(Some("laespiguita"), "client", Some("employee")));
+
+        // Crear pedido en tenant A (micelia)
+        let order_a = r#"{"customer_name":"Ana","customer_email":"ana@micelia.cl","items":"Ostra 500g","total_amount":4500}"#;
+        let (s1, b1) = send_http(
+            state.clone(),
+            &format!(
+                "POST /api/orders HTTP/1.1\r\nHost: localhost\r\nCookie: session={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                jwt_a,
+                order_a.len(),
+                order_a
+            ),
+        )
+        .await;
+        assert_eq!(s1, 200);
+        assert!(b1.contains("\"prev_signature\":\"genesis\""));
+
+        // Crear pedido en tenant B (laespiguita) -> también parte desde genesis propio
+        let order_b = r#"{"customer_name":"Luis","customer_email":"luis@laespiguita.cl","items":"Ostra 250g","total_amount":2500}"#;
+        let (s2, b2) = send_http(
+            state.clone(),
+            &format!(
+                "POST /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                jwt_b,
+                order_b.len(),
+                order_b
+            ),
+        )
+        .await;
+        assert_eq!(s2, 200);
+        assert!(b2.contains("\"prev_signature\":\"genesis\""));
+
+        // Tenant A solo ve pedidos de Tenant A
+        let (s_list_a, list_a) = send_http(
+            state.clone(),
+            &format!(
+                "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                jwt_a
+            ),
+        )
+        .await;
+        assert_eq!(s_list_a, 200);
+        assert!(list_a.contains("ana@micelia.cl"));
+        assert!(!list_a.contains("luis@laespiguita.cl"));
+
+        // Tenant A no puede actualizar el pedido #2 de Tenant B -> 404
+        let put_cross = r#"{"order_id":2,"new_status":"Entregado"}"#;
+        let (s_put_cross, _) = send_http(
+            state.clone(),
+            &format!(
+                "PUT /api/orders/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                jwt_a,
+                put_cross.len(),
+                put_cross
+            ),
+        )
+        .await;
+        assert_eq!(s_put_cross, 404);
+
+        // Verificar cadena TruthSync de Tenant A
+        let (s_ver, ver_body) = send_http(
+            state,
+            &format!(
+                "GET /api/truthsync/verify HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                jwt_a
+            ),
+        )
+        .await;
+        assert_eq!(s_ver, 200);
+        assert!(ver_body.contains("\"chain_valid\":true"));
+        assert!(ver_body.contains("\"tenant_id\":\"micelia\""));
     }
 
-    axum::Json(serde_json::json!({
-        "status": if update_ok { "success" } else { "error" },
-        "signature": signature
-    }))
-}
+    #[tokio::test]
+    async fn public_store_catalog_checkout_and_tracking_work_without_auth() {
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
 
-// Manejador del canal de WebSockets
-async fn ws_handler(ws: WebSocketUpgrade, axum::extract::State(state): axum::extract::State<Arc<AppState>>) -> impl IntoResponse {
-    ws.on_upgrade(|socket| handle_websocket(socket, state))
-}
+        let (s_cat, cat_body) = send_http(
+            state.clone(),
+            "GET /api/store/catalog?tenant_id=impacta HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s_cat, 200);
+        assert!(cat_body.contains("\"tenant_id\":\"impacta\""));
+        assert!(cat_body.contains("Pack Adulto Mayor"));
 
-async fn handle_websocket(mut socket: WebSocket, state: Arc<AppState>) {
-    println!("WebSocket: Cliente del Dashboard conectado.");
-    
-    // Enviar estado actual al conectar
-    let current_chamber = {
-        let chamber = state.chamber.read().await;
-        chamber.clone()
-    };
-    if let Ok(json) = serde_json::to_string(&current_chamber) {
-        let _ = socket.send(Message::Text(json)).await;
+        let checkout = r#"{"tenant_id":"impacta","customer_name":"Elena","customer_email":"elena@cliente.cl","items":"Pack Adulto Mayor (500g) x1","total_amount":4000}"#;
+        let (s_chk, chk_body) = send_http(
+            state.clone(),
+            &format!(
+                "POST /api/store/checkout HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                checkout.len(),
+                checkout
+            ),
+        )
+        .await;
+        assert_eq!(s_chk, 200);
+        assert!(chk_body.contains("\"tenant_id\":\"impacta\""));
+
+        // Tracking con email correcto -> 200; con email distinto -> 404
+        let (s_trk_ok, trk_body) = send_http(
+            state.clone(),
+            "GET /api/store/orders/1?email=elena@cliente.cl&tenant_id=impacta HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s_trk_ok, 200);
+        assert!(trk_body.contains("\"status\":\"Procesando\""));
+
+        let (s_trk_bad, _) = send_http(
+            state,
+            "GET /api/store/orders/1?email=otro@cliente.cl&tenant_id=impacta HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s_trk_bad, 404);
     }
 
-    let mut rx = state.tx.subscribe();
+    #[tokio::test]
+    async fn ws_accepts_rs256_jwt_and_rejects_missing_or_cross_tenant() {
+        let state = test_state(Some("m2m-secret"), Some(TEST_RSA_PUBLIC_PEM));
+        let jwt = sign_test_jwt(&test_claims(Some("micelia"), "client", Some("monitoring")));
 
-    // Bucle duplex para leer comandos del dashboard y enviar telemetría en tiempo real
-    loop {
-        tokio::select! {
-            // Recibir actualizaciones de estado del canal interno
-            Ok(msg_val) = rx.recv() => {
-                if let Ok(json) = serde_json::to_string(&msg_val) {
-                    if socket.send(Message::Text(json)).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            // Recibir acciones/comandos desde el dashboard web
-            Some(result) = socket.recv() => {
-                match result {
-                    Ok(Message::Text(text)) => {
-                        if let Ok(action) = serde_json::from_str::<DashboardAction>(&text) {
-                            let mut chamber = state.chamber.write().await;
-                            let old_state = chamber.current_state.clone();
-                            
-                            if action.action == "next_state" {
-                                if chamber.current_state == "CONTAMINACION_ALERTA" {
-                                    chamber.current_state = "PREPARACION".to_string();
-                                    chamber.damper_closed = false;
-                                    log_state_transition(&state, &chamber.cell_id, &old_state, "PREPARACION").await;
-                                } else {
-                                    let order = vec![
-                                        "PREPARACION", "INCUBACION", "INDUCCION", "FRUCTIFICACION", "COSECHA", "SANITIZACION"
-                                    ];
-                                    if let Some(idx) = order.iter().position(|&x| x == chamber.current_state) {
-                                        let next_idx = (idx + 1) % order.len();
-                                        let next_state = order[next_idx].to_string();
-                                        chamber.current_state = next_state.clone();
-                                        log_state_transition(&state, &chamber.cell_id, &old_state, &next_state).await;
-                                    }
-                                }
-                            } else if action.action == "trigger_alert" {
-                                if chamber.current_state != "CONTAMINACION_ALERTA" {
-                                    chamber.current_state = "CONTAMINACION_ALERTA".to_string();
-                                    chamber.damper_closed = true;
-                                    log_state_transition(&state, &chamber.cell_id, &old_state, "CONTAMINACION_ALERTA").await;
-                                }
-                            }
-                            
-                            // Retransmitir estado actualizado
-                            let _ = state.tx.send(serde_json::to_value(chamber.clone()).unwrap());
-                        }
-                    }
-                    _ => break,
-                }
-            }
-        }
-    }
-    println!("WebSocket: Cliente del Dashboard desconectado.");
-}
-
-// Escribir en el ledger inmutable de TruthSync
-async fn log_state_transition(state: &AppState, cell_id: &str, from: &str, to: &str) {
-    let mock_signature = format!("sha256:{}", zmij::sha256(format!("{}{}{}", cell_id, from, to)));
-    println!("TruthSync Ledger: Registrando cambio {} -> {} (Firma: {})", from, to, mock_signature);
-
-    if let Some(ref pg) = state.pg_client {
-        let res = pg.execute(
-            "INSERT INTO truthsync_ledger (cell_id, state_from, state_to, signature) VALUES ($1, $2, $3, $4)",
-            &[&cell_id.to_string(), &from.to_string(), &to.to_string(), &mock_signature]
-        ).await;
-        if let Err(e) = res {
-            eprintln!("TruthSync Error: No se pudo escribir en PostgreSQL: {}", e);
-        }
-    }
-}
-
-// Proveer la función sha256 usando un mock simple o una función sha256 real
-mod zmij {
-    use sha2::{Sha256, Digest};
-
-    pub fn sha256(data: String) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(data.as_bytes());
-        let result = hasher.finalize();
-        format!("{:x}", result)
+        assert_eq!(send_ws(state.clone(), "/ws", "").await, 401);
+        assert_eq!(
+            send_ws(
+                state.clone(),
+                &format!("/ws?token={}&tenant_id=impacta", jwt),
+                ""
+            )
+            .await,
+            403
+        );
+        assert_eq!(
+            send_ws(state.clone(), &format!("/ws?token={}", jwt), "").await,
+            101
+        );
+        assert_eq!(
+            send_ws(state, "/ws?token=m2m-secret&tenant_id=micelia", "").await,
+            101
+        );
     }
 }

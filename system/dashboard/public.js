@@ -7,29 +7,26 @@ let userOrders = []; // Órdenes del usuario logueado
 let socket = null;
 
 // ==========================================================================
-// AUTENTICACIÓN CORTEX API (/api/orders y /ws) SIN SECRETOS HARDCODEADOS
+// SESIÓN PORTAL (JWT RS256) Y TIENDA MULTI-TENANT PÚBLICA
 // ==========================================================================
-const ORDERS_API_TOKEN_STORAGE_KEY = "micelia_orders_api_token";
+const AUTH_TOKEN_STORAGE_KEY = "micelia_session_token";
 
-function getOrdersApiToken(options = {}) {
-    const { promptIfMissing = false } = options;
-    let token = (sessionStorage.getItem(ORDERS_API_TOKEN_STORAGE_KEY) || "").trim();
-    if (!token && promptIfMissing) {
-        const entered = window.prompt("Ingresa el token ORDERS_API_TOKEN de Cortex (solo se guarda en sessionStorage):");
-        if (entered && entered.trim()) {
-            token = entered.trim();
-            sessionStorage.setItem(ORDERS_API_TOKEN_STORAGE_KEY, token);
-        }
-    }
-    return token;
+function getStoreTenantId() {
+    const params = new URLSearchParams(window.location.search);
+    const raw = (params.get("tenant_id") || params.get("tenant") || "micelia").trim();
+    return /^[a-zA-Z0-9_-]{1,100}$/.test(raw) ? raw : "micelia";
+}
+
+function getStoredSessionToken() {
+    return (sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY) || "").trim();
 }
 
 function clearOrdersApiToken() {
-    sessionStorage.removeItem(ORDERS_API_TOKEN_STORAGE_KEY);
+    sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
 }
 
-function buildOrdersAuthHeaders(extraHeaders = {}, options = {}) {
-    const token = getOrdersApiToken(options);
+function buildOrdersAuthHeaders(extraHeaders = {}) {
+    const token = getStoredSessionToken();
     if (!token) {
         return { ...extraHeaders };
     }
@@ -39,20 +36,32 @@ function buildOrdersAuthHeaders(extraHeaders = {}, options = {}) {
     };
 }
 
-// Base de Datos de Usuarios (Inicialización de prueba local)
-const DEFAULT_USERS = [
-    { name: "Juan Pérez", email: "juan@gmail.com", role: "customer" },
-    { name: "María González", email: "maria@gmail.com", role: "customer" },
-    { name: "Sofía Editora", email: "editor@micelia.cl", role: "editor" },
-    { name: "Admin Micelia", email: "admin@micelia.cl", role: "operator" }
-];
-let miceliaUsers = [];
-const savedUsers = localStorage.getItem("micelia_users");
-if (savedUsers) {
-    miceliaUsers = JSON.parse(savedUsers);
-} else {
-    miceliaUsers = [...DEFAULT_USERS];
-    localStorage.setItem("micelia_users", JSON.stringify(miceliaUsers));
+async function initPortalSession() {
+    // Limpiar credenciales simuladas heredadas en localStorage
+    localStorage.removeItem("micelia_users");
+    localStorage.removeItem("micelia_current_user");
+
+    try {
+        const res = await fetch("/api/auth/session", {
+            credentials: "include",
+            headers: buildOrdersAuthHeaders(),
+        });
+        if (!res.ok) {
+            currentUser = null;
+            return;
+        }
+        const session = await res.json();
+        currentUser = {
+            name: session.email ? session.email.split("@")[0] : session.sub,
+            email: session.email || session.sub,
+            role: session.profile === "portal_admin" || session.profile === "employee" || session.profile === "technician" ? "operator" : session.profile,
+            tenant_id: session.tenant_id,
+        };
+        updateUserUI();
+        loadUserOrders();
+    } catch (_) {
+        currentUser = null;
+    }
 }
 
 // Base de Datos de Artículos (Camino Micelia)
@@ -181,21 +190,17 @@ document.addEventListener("DOMContentLoaded", () => {
     const profileNavContainer = document.getElementById("profile-nav-container");
     const loginForm = document.getElementById("login-form");
 
-    // Verificar si ya hay sesión iniciada en localStorage
-    const savedUser = localStorage.getItem("micelia_current_user");
-    if (savedUser) {
-        currentUser = JSON.parse(savedUser);
-        updateUserUI();
-        loadUserOrders();
-    }
+    // Verificar sesión real en Cortex (/api/auth/session) sin usar localStorage
+    initPortalSession();
 
     // Eventos de Navegación
-    if (loginNavBtn) {
-        loginNavBtn.addEventListener("click", () => {
+    document.querySelectorAll("#login-nav-btn").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+            e.preventDefault();
             const modal = document.getElementById("login-modal");
             if (modal) modal.classList.add("open");
         });
-    }
+    });
 
     if (profileNavContainer) {
         profileNavContainer.addEventListener("click", () => {
@@ -272,32 +277,26 @@ document.addEventListener("DOMContentLoaded", () => {
             const total = calculateTotal();
     
             const orderPayload = {
+                tenant_id: getStoreTenantId(),
                 customer_name: name,
                 customer_email: email,
                 items: `${itemsList} (Despacho: ${address})`,
                 total_amount: total
             };
     
-            // Simular validación bancaria
+            // Enviar pedido al checkout público multi-tenant de Cortex
             setTimeout(async () => {
                 try {
-                    const response = await fetch("/api/orders", {
+                    const response = await fetch("/api/store/checkout", {
                         method: "POST",
-                        headers: buildOrdersAuthHeaders({ "Content-Type": "application/json" }, { promptIfMissing: true }),
+                        headers: { "Content-Type": "application/json" },
                         body: JSON.stringify(orderPayload)
                     });
-                    if (response.status === 401) {
-                        clearOrdersApiToken();
-                        throw new Error("Autenticación requerida (401 Unauthorized)");
-                    }
                     if (!response.ok) {
                         throw new Error(`HTTP ${response.status}`);
                     }
                     
                     const resData = await response.json();
-                    if (!socket || socket.readyState === WebSocket.CLOSED) {
-                        connectClientWebSocket();
-                    }
                     
                     if (processing) processing.style.display = "none";
                     const successDiv = document.getElementById("payment-success");
@@ -305,29 +304,27 @@ document.addEventListener("DOMContentLoaded", () => {
                     
                     const hashText = document.getElementById("sig-hash-text");
                     const signatureVal = resData.signature || "sha256:error_firma";
-                    if (hashText) hashText.textContent = signatureVal;
+                    if (hashText) {
+                        hashText.textContent = `Pedido #${resData.id} (${resData.tenant_id}) · ${signatureVal}`;
+                    }
                     
                     // Asignar lote dinámico para pasaporte de cosecha
                     setupHarvestPassportLink(signatureVal);
                     
-                    // Si el usuario está autenticado, refrescar sus órdenes
+                    // Si el usuario está autenticado en el portal, refrescar sus órdenes
                     if (currentUser) {
                         await loadUserOrders();
                     }
                     
                 } catch (err) {
                     console.error("Error al enviar pedido a Cortex:", err);
-                    const fakeSig = "sha256:local_" + Math.random().toString(36).substring(2, 15);
                     if (processing) processing.style.display = "none";
                     const successDiv = document.getElementById("payment-success");
                     if (successDiv) successDiv.style.display = "block";
                     const hashText = document.getElementById("sig-hash-text");
-                    if (hashText) hashText.textContent = fakeSig + " (Cortex Offline - Firma Local)";
-                    
-                    // Asignar lote dinámico para pasaporte de cosecha (offline fallback)
-                    setupHarvestPassportLink(fakeSig);
+                    if (hashText) hashText.textContent = "Error conectando con Cortex para registrar el pedido.";
                 }
-            }, 2000);
+            }, 800);
         });
     }
 
@@ -346,15 +343,34 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-    // Formulario de Inicio de Sesión
-    if (loginForm) {
-        loginForm.addEventListener("submit", (e) => {
+    // Formulario de Seguimiento Público de Pedido
+    const trackForm = document.getElementById("public-track-form");
+    if (trackForm) {
+        trackForm.addEventListener("submit", async (e) => {
             e.preventDefault();
-            const emailInput = document.getElementById("login-email");
-            if (emailInput) {
-                const email = emailInput.value;
-                const name = email.split("@")[0]; // Nombre simplificado
-                loginUser(email, name, "Email");
+            const orderId = document.getElementById("track-order-id")?.value.trim();
+            const email = document.getElementById("track-order-email")?.value.trim();
+            const resultBox = document.getElementById("track-order-result");
+            if (!orderId || !email || !resultBox) return;
+
+            resultBox.style.display = "block";
+            resultBox.textContent = "Consultando TruthSync...";
+            try {
+                const tenantId = encodeURIComponent(getStoreTenantId());
+                const res = await fetch(`/api/store/orders/${encodeURIComponent(orderId)}?email=${encodeURIComponent(email)}&tenant_id=${tenantId}`);
+                if (!res.ok) {
+                    resultBox.innerHTML = `<span style="color:#f87171;">Pedido no encontrado para ese correo y organización.</span>`;
+                    return;
+                }
+                const order = await res.json();
+                resultBox.innerHTML = `
+                    <div><strong>Pedido #${order.id}</strong> (${order.tenant_id})</div>
+                    <div>Estado: <strong style="color: var(--accent-gold);">${order.status}</strong></div>
+                    <div>Detalle: ${order.items}</div>
+                    <div style="font-family: monospace; font-size: 0.75rem; word-break: break-all; margin-top: 0.4rem;">Firma: ${order.signature}</div>
+                `;
+            } catch (_) {
+                resultBox.innerHTML = `<span style="color:#f87171;">Error consultando estado del pedido.</span>`;
             }
         });
     }
@@ -521,14 +537,13 @@ function orderPredictedItem() {
 // CONEXIÓN WEBSOCKET Y SEGUIMIENTO EN TIEMPO REAL
 // ==========================================================================
 function connectClientWebSocket() {
-    const token = getOrdersApiToken();
-    if (!token) {
-        console.info("ORDERS_API_TOKEN no configurado en sessionStorage; WebSocket /ws en espera.");
+    if (!currentUser) {
         return;
     }
+    const token = getStoredSessionToken();
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
     const baseWsUrl = location.host ? `${wsProto}//${location.host}/ws` : "ws://127.0.0.1:8080/ws";
-    const wsUrl = `${baseWsUrl}?token=${encodeURIComponent(token)}`;
+    const wsUrl = token ? `${baseWsUrl}?token=${encodeURIComponent(token)}` : baseWsUrl;
     
     socket = new WebSocket(wsUrl);
 
@@ -564,82 +579,44 @@ function connectClientWebSocket() {
     };
 
     socket.onclose = () => {
-        if (getOrdersApiToken()) {
+        if (currentUser) {
             setTimeout(connectClientWebSocket, 5000);
         }
     };
 }
 
-// ==========================================================================
-// AUXILIARES DE LOGIN Y MODALES
-// ==========================================================================
-
-function loginSocial(platform) {
-    // Simular login con popup
-    alert(`Conectando con pasarela de autenticación de ${platform}...`);
-    const name = platform === "Google" ? "María González (Google)" : "Juan Pérez (Facebook)";
-    const email = platform === "Google" ? "maria.g@gmail.com" : "juan.fb@hotmail.com";
-    loginUser(email, name, platform);
-}
-
-function loginUser(email, name, provider) {
-    let role = "customer";
-    const foundUser = miceliaUsers.find(u => u.email.toLowerCase() === email.toLowerCase());
-    if (foundUser) {
-        role = foundUser.role;
-    } else {
-        // Fallback dinámico por patrón
-        if (email.toLowerCase().endsWith("@micelia.cl")) {
-            role = "operator";
-        } else if (email.toLowerCase().includes("editor")) {
-            role = "editor";
-        }
-        // Registrar en nuestra base de datos simulada para futura gestión
-        miceliaUsers.push({ name, email, role });
-        localStorage.setItem("micelia_users", JSON.stringify(miceliaUsers));
-    }
-
-    currentUser = { name, email, provider, role };
-    localStorage.setItem("micelia_current_user", JSON.stringify(currentUser));
-    
-    updateUserUI();
-    closeLoginModal();
-    
-    // Si es operador, redirigir inmediatamente a admin.html
-    if (role === "operator") {
-        window.location.href = "admin.html";
-    } else {
-        loadUserOrders();
-    }
-}
-
 function logoutUser() {
     currentUser = null;
     userOrders = [];
-    localStorage.removeItem("micelia_current_user");
-    
-    document.getElementById("login-nav-btn").style.display = "block";
-    document.getElementById("profile-nav-container").style.display = "none";
-    
+    clearOrdersApiToken();
+    if (socket) socket.close();
+
+    document.querySelectorAll("#login-nav-btn").forEach((el) => { el.style.display = "block"; });
+    const profileCont = document.getElementById("profile-nav-container");
+    if (profileCont) profileCont.style.display = "none";
+
     closeProfileModal();
 }
 
 function updateUserUI() {
-    document.getElementById("login-nav-btn").style.display = "none";
+    if (!currentUser) return;
+    document.querySelectorAll("#login-nav-btn").forEach((el) => { el.style.display = "none"; });
     const profileCont = document.getElementById("profile-nav-container");
-    profileCont.style.display = "flex";
-    
-    // Iniciales o primer nombre
+    if (profileCont) profileCont.style.display = "flex";
+
     const shortName = currentUser.name.split(" ")[0];
-    document.getElementById("profile-name-text").textContent = shortName;
+    const nameEl = document.getElementById("profile-name-text");
+    if (nameEl) nameEl.textContent = shortName;
 }
 
 async function loadUserOrders() {
+    if (!currentUser) return;
     try {
         const response = await fetch("/api/orders", {
-            headers: buildOrdersAuthHeaders({}, { promptIfMissing: true })
+            credentials: "include",
+            headers: buildOrdersAuthHeaders()
         });
-        if (response.status === 401) {
+        if (response.status === 401 || response.status === 403) {
             clearOrdersApiToken();
             return;
         }

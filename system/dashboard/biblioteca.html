@@ -877,14 +877,26 @@
             localStorage.setItem("micelia_library_articles", JSON.stringify(ARTICLES));
         }
 
-        const userStr = localStorage.getItem("micelia_current_user");
-        const currentUserObj = userStr ? JSON.parse(userStr) : null;
-        const isEditorUser = currentUserObj && (currentUserObj.role === 'editor' || currentUserObj.role === 'operator');
-
-        if (isEditorUser) {
-            const bar = document.getElementById("editor-actions-bar");
-            if (bar) bar.style.display = "flex";
-        }
+        localStorage.removeItem("micelia_current_user");
+        let isEditorUser = false;
+        (async function checkEditorSession() {
+            try {
+                const token = (sessionStorage.getItem("micelia_session_token") || "").trim();
+                const res = await fetch("/api/auth/session", {
+                    credentials: "include",
+                    headers: token ? { Authorization: `Bearer ${token}` } : {},
+                });
+                if (res.ok) {
+                    const session = await res.json();
+                    if (["portal_admin", "employee", "technician"].includes(session.profile)) {
+                        isEditorUser = true;
+                        const bar = document.getElementById("editor-actions-bar");
+                        if (bar) bar.style.display = "flex";
+                        if (typeof renderGrid === "function") renderGrid(ARTICLES);
+                    }
+                }
+            } catch (_) {}
+        })();
 
         function renderGrid(articles) {
             const grid = document.getElementById('article-grid');

@@ -734,13 +734,22 @@
             return;
         }
 
-        // Mostrar botón de edición si corresponde
-        const userStr = localStorage.getItem("micelia_current_user");
-        const currentUser = userStr ? JSON.parse(userStr) : null;
-        if (currentUser && (currentUser.role === 'editor' || currentUser.role === 'operator')) {
-            const editBtn = document.getElementById("quick-edit-btn");
-            if (editBtn) editBtn.style.display = "inline-flex";
-        }
+        // Mostrar botón de edición solo si hay sesión RS256 con perfil autorizado
+        localStorage.removeItem("micelia_current_user");
+        try {
+            const token = (sessionStorage.getItem("micelia_session_token") || "").trim();
+            const authRes = await fetch("/api/auth/session", {
+                credentials: "include",
+                headers: token ? { Authorization: `Bearer ${token}` } : {},
+            });
+            if (authRes.ok) {
+                const session = await authRes.json();
+                if (["portal_admin", "employee", "technician"].includes(session.profile)) {
+                    const editBtn = document.getElementById("quick-edit-btn");
+                    if (editBtn) editBtn.style.display = "inline-flex";
+                }
+            }
+        } catch (_) {}
 
         // Primero intentar cargar desde localStorage
         if (docId) {

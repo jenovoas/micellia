@@ -2,11 +2,17 @@ services:
   db:
     image: postgres:16-alpine
     restart: unless-stopped
-    env_file: /etc/micelia/db.env
+    env_file:
+      - path: /etc/micelia/db.env
+        required: false
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-micelia}
+      POSTGRES_USER: ${POSTGRES_USER:-micelia}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     volumes:
       - db-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U micelia -d micelia"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-micelia} -d ${POSTGRES_DB:-micelia}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -23,9 +29,22 @@ services:
       retries: 10
     networks: [micelia-net]
   cortex:
-    image: micelia-cortex:3bc5780
+    image: micelia-cortex:${MICELIA_IMAGE_TAG:-latest}
     restart: unless-stopped
-    env_file: /etc/micelia/app.env
+    env_file:
+      - path: /etc/micelia/app.env
+        required: false
+    environment:
+      PORT: ${PORT:-8080}
+      TCP_BIND_ADDR: ${TCP_BIND_ADDR:-127.0.0.1}
+      TCP_PORT: ${TCP_PORT:-4000}
+      STATIC_DIR: ${STATIC_DIR:-/app/dashboard}
+      DATABASE_URL: ${DATABASE_URL:-}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
+      JWT_ISSUER: ${JWT_ISSUER:-urn:pinguinoseguro:auth}
+      DEFAULT_TENANT_ID: ${DEFAULT_TENANT_ID:-micelia}
+      ORDERS_API_TOKEN: ${ORDERS_API_TOKEN:-}
     depends_on:
       db: {condition: service_healthy}
       redis: {condition: service_healthy}
