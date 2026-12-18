@@ -148,7 +148,10 @@ async fn main() {
                     eprintln!("Error de conexión en Postgres: {}", e);
                 }
             });
-            println!("TruthSync: Conectado a PostgreSQL en {}", pg_url);
+            println!(
+                "TruthSync: Conectado a PostgreSQL en {}",
+                sanitize_database_url(&pg_url)
+            );
 
             init_pg_schema(&client, &default_tenant_id).await;
             Some(client)
@@ -163,7 +166,10 @@ async fn main() {
     let redis_conn = match redis::Client::open(redis_url.as_str()) {
         Ok(client) => match client.get_tokio_connection().await {
             Ok(conn) => {
-                println!("State Cache: Conectado a Redis en {}", redis_url);
+                println!(
+                    "State Cache: Conectado a Redis en {}",
+                    sanitize_database_url(&redis_url)
+                );
                 Some(conn)
             }
             Err(_) => {
@@ -380,6 +386,68 @@ fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
 fn resolve_tcp_bind_addr(raw: Option<String>, port: u16) -> String {
     let host = parse_non_empty_env(raw).unwrap_or_else(|| DEFAULT_TCP_BIND_ADDR.to_string());
     format!("{}:{}", host, port)
+}
+
+/// Redacta credenciales (`usuario:password@`) y parámetros de consulta/fragmento
+/// de una cadena de conexión para evitar exposición de secretos en logs.
+fn sanitize_database_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "<redacted>".to_string();
+    }
+
+    let Some(scheme_end) = trimmed.find("://") else {
+        return "<redacted>".to_string();
+    };
+
+    let scheme = &trimmed[..scheme_end];
+    if scheme.is_empty() {
+        return "<redacted>".to_string();
+    }
+
+    let rest = &trimmed[scheme_end + 3..];
+    // Buscar `@` antes de recortar `/`, `?` o `#` para que contraseñas sin
+    // percent-encoding que contengan esos caracteres no trunquen la autoridad.
+    let after_userinfo = match rest.rfind('@') {
+        Some(idx) => &rest[idx + 1..],
+        None => rest,
+    };
+
+    let without_query = match after_userinfo.find(['?', '#']) {
+        Some(idx) => &after_userinfo[..idx],
+        None => after_userinfo,
+    };
+
+    let (host_port, path) = match without_query.find('/') {
+        Some(idx) => (&without_query[..idx], &without_query[idx..]),
+        None => (without_query, ""),
+    };
+
+    if host_port.is_empty() || !is_plausible_host_port(host_port) {
+        return format!("{}://<redacted>", scheme);
+    }
+
+    format!("{}://{}{}", scheme, host_port, path)
+}
+
+fn is_plausible_host_port(host_port: &str) -> bool {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ipv6, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() {
+            return false;
+        }
+        return after_bracket.is_empty()
+            || after_bracket
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok());
+    }
+
+    match host_port.split_once(':') {
+        Some((host, port)) => !host.is_empty() && port.parse::<u16>().is_ok(),
+        None => true,
+    }
 }
 
 fn current_utc_timestamp() -> String {
@@ -1347,7 +1415,10 @@ mod telemetry_tests {
 
 #[cfg(test)]
 mod saas_auth_and_tenant_tests {
-    use super::{build_app, resolve_tcp_bind_addr, AppState, ChamberState, DEFAULT_TENANT_ID};
+    use super::{
+        build_app, resolve_tcp_bind_addr, sanitize_database_url, AppState, ChamberState,
+        DEFAULT_TENANT_ID,
+    };
     use crate::auth::{
         constant_time_eq, parse_jwt_public_key, parse_non_empty_env, JwtClaims, DEFAULT_JWT_ISSUER,
     };
@@ -1525,6 +1596,72 @@ FwIDAQAB
         assert!(!constant_time_eq(b"secret-token", b"short"));
         assert_eq!(parse_non_empty_env(Some("  \n ".to_string())), None);
         assert_eq!(resolve_tcp_bind_addr(None, 4000), "127.0.0.1:4000");
+    }
+
+    #[test]
+    fn sanitize_database_url_redacts_credentials_and_query_params() {
+        assert_eq!(
+            sanitize_database_url("postgresql://postgres:supersecret@db.micelia.local:5432/micelia"),
+            "postgresql://db.micelia.local:5432/micelia"
+        );
+        assert_eq!(
+            sanitize_database_url(
+                "postgres://alice:p@ss:w0rd@10.0.0.8:5432/prod?sslmode=require&password=leak#frag"
+            ),
+            "postgres://10.0.0.8:5432/prod"
+        );
+        assert_eq!(
+            sanitize_database_url("postgresql://alice:secret@db.micelia.local?sslmode=require"),
+            "postgresql://db.micelia.local"
+        );
+        assert_eq!(
+            sanitize_database_url("postgresql://localhost:5432/micelia"),
+            "postgresql://localhost:5432/micelia"
+        );
+        assert_eq!(
+            sanitize_database_url("redis://:redispass@127.0.0.1:6379/0?timeout=5"),
+            "redis://127.0.0.1:6379/0"
+        );
+        assert_eq!(
+            sanitize_database_url("postgresql://user:pass@/micelia?host=/var/run/postgresql"),
+            "postgresql://<redacted>"
+        );
+        assert_eq!(
+            sanitize_database_url("host=localhost port=5432 dbname=micelia user=postgres password=secret"),
+            "<redacted>"
+        );
+    }
+
+    #[test]
+    fn sanitize_database_url_redacts_passwords_with_delimiters() {
+        let with_slash =
+            sanitize_database_url("postgres://user:pass/with/slash@db:5432/mydb?sslmode=require#frag");
+        assert_eq!(with_slash, "postgres://db:5432/mydb");
+        assert!(!with_slash.contains("user"));
+        assert!(!with_slash.contains("pass/with/slash"));
+
+        let with_query =
+            sanitize_database_url("postgres://alice:p?ss=1&x=2@db:5432/mydb?sslmode=require");
+        assert_eq!(with_query, "postgres://db:5432/mydb");
+        assert!(!with_query.contains("alice"));
+        assert!(!with_query.contains("p?ss"));
+
+        let with_fragment =
+            sanitize_database_url("postgres://alice:p#ss#word@db:5432/mydb#frag");
+        assert_eq!(with_fragment, "postgres://db:5432/mydb");
+        assert!(!with_fragment.contains("alice"));
+        assert!(!with_fragment.contains("p#ss"));
+
+        let with_all =
+            sanitize_database_url("redis://admin:p@ss/w?rd#1:2@127.0.0.1:6379/0?timeout=5#top");
+        assert_eq!(with_all, "redis://127.0.0.1:6379/0");
+        assert!(!with_all.contains("admin"));
+        assert!(!with_all.contains("p@ss"));
+
+        let missing_at_userinfo =
+            sanitize_database_url("postgres://user:secret_pass/mydb");
+        assert_eq!(missing_at_userinfo, "postgres://<redacted>");
+        assert!(!missing_at_userinfo.contains("secret_pass"));
     }
 
     #[tokio::test]
