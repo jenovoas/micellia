@@ -97,7 +97,7 @@ async fn main() {
                     eprintln!("Error de conexión en Postgres: {}", e);
                 }
             });
-            println!("TruthSync: Conectado a PostgreSQL en {}", pg_url);
+            println!("TruthSync: Conectado a PostgreSQL en {}", sanitize_database_url(&pg_url));
             
             // Crear tabla de ledger si no existe
             let _ = client.execute(
@@ -144,7 +144,7 @@ async fn main() {
     let redis_conn = match redis::Client::open(redis_url.as_str()) {
         Ok(client) => match client.get_tokio_connection().await {
             Ok(conn) => {
-                println!("State Cache: Conectado a Redis en {}", redis_url);
+                println!("State Cache: Conectado a Redis en {}", sanitize_database_url(&redis_url));
                 Some(conn)
             }
             Err(_) => {
@@ -247,6 +247,42 @@ fn parse_orders_api_token(raw: Option<String>) -> Option<String> {
             Some(trimmed.to_string())
         }
     })
+}
+
+/// Redacta credenciales (`usuario:password@`) y parámetros de consulta/fragmento
+/// de una cadena de conexión para evitar exposición de secretos en logs.
+fn sanitize_database_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "<redacted>".to_string();
+    }
+
+    let Some(scheme_end) = trimmed.find("://") else {
+        return "<redacted>".to_string();
+    };
+
+    let scheme = &trimmed[..scheme_end];
+    let rest = &trimmed[scheme_end + 3..];
+    let without_query = match rest.find(['?', '#']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+
+    let (authority, path) = match without_query.find('/') {
+        Some(idx) => (&without_query[..idx], &without_query[idx..]),
+        None => (without_query, ""),
+    };
+
+    let host_port = match authority.rfind('@') {
+        Some(idx) => &authority[idx + 1..],
+        None => authority,
+    };
+
+    if host_port.is_empty() {
+        return format!("{}://<redacted>", scheme);
+    }
+
+    format!("{}://{}{}", scheme, host_port, path)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -519,7 +555,7 @@ mod telemetry_tests {
 
 #[cfg(test)]
 mod orders_auth_tests {
-    use super::{build_app, constant_time_eq, parse_orders_api_token, resolve_tcp_bind_addr, AppState, ChamberState};
+    use super::{build_app, constant_time_eq, parse_orders_api_token, resolve_tcp_bind_addr, sanitize_database_url, AppState, ChamberState};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -718,6 +754,40 @@ mod orders_auth_tests {
         assert_eq!(resolve_tcp_bind_addr(None, 4000), "127.0.0.1:4000");
         assert_eq!(resolve_tcp_bind_addr(Some("  \n".to_string()), 4000), "127.0.0.1:4000");
         assert_eq!(resolve_tcp_bind_addr(Some(" 10.0.0.5 ".to_string()), 4000), "10.0.0.5:4000");
+    }
+
+    #[test]
+    fn sanitize_database_url_redacts_credentials_and_query_params() {
+        assert_eq!(
+            sanitize_database_url("postgresql://postgres:supersecret@db.micelia.local:5432/micelia"),
+            "postgresql://db.micelia.local:5432/micelia"
+        );
+        assert_eq!(
+            sanitize_database_url(
+                "postgres://alice:p@ss:w0rd@10.0.0.8:5432/prod?sslmode=require&password=leak#frag"
+            ),
+            "postgres://10.0.0.8:5432/prod"
+        );
+        assert_eq!(
+            sanitize_database_url("postgresql://alice:secret@db.micelia.local?sslmode=require"),
+            "postgresql://db.micelia.local"
+        );
+        assert_eq!(
+            sanitize_database_url("postgresql://localhost:5432/micelia"),
+            "postgresql://localhost:5432/micelia"
+        );
+        assert_eq!(
+            sanitize_database_url("redis://:redispass@127.0.0.1:6379/0?timeout=5"),
+            "redis://127.0.0.1:6379/0"
+        );
+        assert_eq!(
+            sanitize_database_url("postgresql://user:pass@/micelia?host=/var/run/postgresql"),
+            "postgresql://<redacted>"
+        );
+        assert_eq!(
+            sanitize_database_url("host=localhost port=5432 dbname=micelia user=postgres password=secret"),
+            "<redacted>"
+        );
     }
 
     #[tokio::test]
