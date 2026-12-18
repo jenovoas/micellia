@@ -68,6 +68,7 @@ struct AppState {
     tx: broadcast::Sender<serde_json::Value>,
     pg_client: Option<tokio_postgres::Client>,
     redis_client: Option<redis::aio::Connection>,
+    orders_api_token: Option<String>,
 }
 
 #[tokio::main]
@@ -155,6 +156,11 @@ async fn main() {
         }
     };
 
+    let orders_api_token = parse_orders_api_token(std::env::var("ORDERS_API_TOKEN").ok());
+    if orders_api_token.is_none() {
+        eprintln!("AVISO: ORDERS_API_TOKEN no configurado; la API de órdenes operará en modo fail-closed (401 Unauthorized).");
+    }
+
     // Inicializar estado compartido y canal de transmisión
     let (tx, _) = broadcast::channel(100);
     let app_state = Arc::new(AppState {
@@ -162,6 +168,7 @@ async fn main() {
         tx,
         pg_client,
         redis_client: redis_conn,
+        orders_api_token,
     });
 
     // Clonar estado para las distintas tareas
@@ -185,17 +192,102 @@ async fn main() {
     });
 
     // 2. Iniciar Servidor API Axum y WebSockets
-    let app = Router::new()
-        .route("/ws", get(ws_handler))
-        .route("/api/orders", get(get_orders).post(create_order))
-        .route("/api/orders/status", put(update_order_status))
-        .fallback_service(tower_http::services::ServeDir::new(static_dir))
-        .layer(CorsLayer::permissive())
-        .with_state(state_http);
+    let app = build_app(state_http, static_dir);
 
     let listener_http = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", http_port)).await.unwrap();
     println!("API Gateway: Servidor HTTP/WebSocket listo en http://0.0.0.0:{}", http_port);
     axum::serve(listener_http, app).await.unwrap();
+}
+
+fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
+    let orders_routes = Router::new()
+        .route("/api/orders", get(get_orders).post(create_order))
+        .route("/api/orders/status", put(update_order_status))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_orders_auth,
+        ));
+
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .merge(orders_routes)
+        .fallback_service(tower_http::services::ServeDir::new(static_dir))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+fn parse_orders_api_token(raw: Option<String>) -> Option<String> {
+    raw.and_then(|token| {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let len_match = a.len() == b.len();
+    let max_len = a.len().max(b.len());
+    let mut diff: u8 = if len_match { 0 } else { 1 };
+    for i in 0..max_len {
+        let lhs = a.get(i).copied().unwrap_or(0);
+        let rhs = b.get(i).copied().unwrap_or(0);
+        diff |= lhs ^ rhs;
+    }
+    std::hint::black_box(diff) == 0 && len_match
+}
+
+fn extract_presented_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    if let Some(auth_val) = headers.get(axum::http::header::AUTHORIZATION) {
+        let auth_str = auth_val.to_str().ok()?;
+        if auth_str.len() >= 7 && auth_str[..7].eq_ignore_ascii_case("bearer ") {
+            let token = auth_str[7..].trim();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+        return None;
+    }
+
+    if let Some(api_key_val) = headers.get("x-api-key") {
+        let api_key_str = api_key_val.to_str().ok()?.trim();
+        if !api_key_str.is_empty() {
+            return Some(api_key_str);
+        }
+    }
+
+    None
+}
+
+fn is_orders_authorized(expected_token: Option<&str>, headers: &axum::http::HeaderMap) -> bool {
+    let Some(expected) = expected_token.filter(|t| !t.trim().is_empty()) else {
+        // Fail-closed: si no hay token configurado en el servidor, rechazar siempre.
+        return false;
+    };
+    let Some(presented) = extract_presented_token(headers) else {
+        return false;
+    };
+    constant_time_eq(expected.as_bytes(), presented.as_bytes())
+}
+
+async fn require_orders_auth(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !is_orders_authorized(state.orders_api_token.as_deref(), request.headers()) {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({
+                "status": "error",
+                "error": "unauthorized"
+            })),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 const MAX_TELEMETRY_FRAME_BYTES: usize = 4096;
@@ -341,6 +433,158 @@ mod telemetry_tests {
     #[test]
     fn rejects_malformed_json_frame() {
         assert!(parse_telemetry_frame(b"{not-json}\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod orders_auth_tests {
+    use super::{build_app, constant_time_eq, parse_orders_api_token, AppState, ChamberState};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{broadcast, RwLock};
+
+    fn test_state(orders_api_token: Option<&str>) -> Arc<AppState> {
+        let (tx, _) = broadcast::channel(16);
+        Arc::new(AppState {
+            chamber: RwLock::new(ChamberState::default()),
+            tx,
+            pg_client: None,
+            redis_client: None,
+            orders_api_token: orders_api_token.map(str::to_string),
+        })
+    }
+
+    async fn send_http_request(
+        orders_api_token: Option<&str>,
+        raw_request: &str,
+    ) -> (u16, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_app(test_state(orders_api_token), ".".to_string());
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw_request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        server.abort();
+
+        let text = String::from_utf8_lossy(&response).to_string();
+        let status_code = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("valid HTTP status line");
+        (status_code, text)
+    }
+
+    #[test]
+    fn constant_time_eq_handles_equal_and_unequal_slices() {
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"secret-token", b"short"));
+        assert!(!constant_time_eq(b"", b"nonempty"));
+    }
+
+    #[test]
+    fn parse_orders_api_token_rejects_empty_and_whitespace() {
+        assert_eq!(parse_orders_api_token(None), None);
+        assert_eq!(parse_orders_api_token(Some("".to_string())), None);
+        assert_eq!(parse_orders_api_token(Some("   \n\t ".to_string())), None);
+        assert_eq!(
+            parse_orders_api_token(Some("  token-123 \n".to_string())),
+            Some("token-123".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn orders_api_fails_closed_when_token_is_not_configured() {
+        let (status_get, _) = send_http_request(
+            None,
+            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer any-token\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_get, 401);
+
+        let body = r#"{"customer_name":"Test","customer_email":"t@example.com","items":"Ostra","total_amount":4500}"#;
+        let post_req = format!(
+            "POST /api/orders HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (status_post, _) = send_http_request(None, &post_req).await;
+        assert_eq!(status_post, 401);
+
+        let put_body = r#"{"order_id":1,"new_status":"Entregado"}"#;
+        let put_req = format!(
+            "PUT /api/orders/status HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            put_body.len(),
+            put_body
+        );
+        let (status_put, _) = send_http_request(None, &put_req).await;
+        assert_eq!(status_put, 401);
+    }
+
+    #[tokio::test]
+    async fn orders_api_rejects_missing_and_invalid_tokens() {
+        let (status_missing, _) = send_http_request(
+            Some("expected-test-token"),
+            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_missing, 401);
+
+        let (status_invalid_bearer, _) = send_http_request(
+            Some("expected-test-token"),
+            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_invalid_bearer, 401);
+
+        let (status_invalid_apikey, _) = send_http_request(
+            Some("expected-test-token"),
+            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nX-API-Key: wrong-token\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_invalid_apikey, 401);
+    }
+
+    #[tokio::test]
+    async fn orders_api_accepts_valid_bearer_and_api_key_tokens() {
+        let (status_get, body_get) = send_http_request(
+            Some("expected-test-token"),
+            "GET /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer expected-test-token\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_get, 200);
+        assert!(body_get.contains("mock_initial_order_signature_12345"));
+
+        let post_body = r#"{"customer_name":"Test","customer_email":"t@example.com","items":"Ostra","total_amount":4500}"#;
+        let post_req = format!(
+            "POST /api/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer expected-test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            post_body.len(),
+            post_body
+        );
+        let (status_post, body_post) = send_http_request(Some("expected-test-token"), &post_req).await;
+        assert_eq!(status_post, 200);
+        assert!(body_post.contains("\"status\":\"success\""));
+
+        let put_body = r#"{"order_id":1,"new_status":"Entregado"}"#;
+        let put_req = format!(
+            "PUT /api/orders/status HTTP/1.1\r\nHost: localhost\r\nX-API-Key: expected-test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            put_body.len(),
+            put_body
+        );
+        let (status_put, body_put) = send_http_request(Some("expected-test-token"), &put_req).await;
+        assert_eq!(status_put, 200);
+        assert!(body_put.contains("\"status\":\"success\""));
     }
 }
 
