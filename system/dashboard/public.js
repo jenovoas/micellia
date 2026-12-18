@@ -6,6 +6,39 @@ let currentUser = null;
 let userOrders = []; // Órdenes del usuario logueado
 let socket = null;
 
+// ==========================================================================
+// AUTENTICACIÓN CORTEX API (/api/orders y /ws) SIN SECRETOS HARDCODEADOS
+// ==========================================================================
+const ORDERS_API_TOKEN_STORAGE_KEY = "micelia_orders_api_token";
+
+function getOrdersApiToken(options = {}) {
+    const { promptIfMissing = false } = options;
+    let token = (sessionStorage.getItem(ORDERS_API_TOKEN_STORAGE_KEY) || "").trim();
+    if (!token && promptIfMissing) {
+        const entered = window.prompt("Ingresa el token ORDERS_API_TOKEN de Cortex (solo se guarda en sessionStorage):");
+        if (entered && entered.trim()) {
+            token = entered.trim();
+            sessionStorage.setItem(ORDERS_API_TOKEN_STORAGE_KEY, token);
+        }
+    }
+    return token;
+}
+
+function clearOrdersApiToken() {
+    sessionStorage.removeItem(ORDERS_API_TOKEN_STORAGE_KEY);
+}
+
+function buildOrdersAuthHeaders(extraHeaders = {}, options = {}) {
+    const token = getOrdersApiToken(options);
+    if (!token) {
+        return { ...extraHeaders };
+    }
+    return {
+        ...extraHeaders,
+        Authorization: `Bearer ${token}`,
+    };
+}
+
 // Base de Datos de Usuarios (Inicialización de prueba local)
 const DEFAULT_USERS = [
     { name: "Juan Pérez", email: "juan@gmail.com", role: "customer" },
@@ -250,11 +283,21 @@ document.addEventListener("DOMContentLoaded", () => {
                 try {
                     const response = await fetch("/api/orders", {
                         method: "POST",
-                        headers: { "Content-Type": "application/json" },
+                        headers: buildOrdersAuthHeaders({ "Content-Type": "application/json" }, { promptIfMissing: true }),
                         body: JSON.stringify(orderPayload)
                     });
+                    if (response.status === 401) {
+                        clearOrdersApiToken();
+                        throw new Error("Autenticación requerida (401 Unauthorized)");
+                    }
+                    if (!response.ok) {
+                        throw new Error(`HTTP ${response.status}`);
+                    }
                     
                     const resData = await response.json();
+                    if (!socket || socket.readyState === WebSocket.CLOSED) {
+                        connectClientWebSocket();
+                    }
                     
                     if (processing) processing.style.display = "none";
                     const successDiv = document.getElementById("payment-success");
@@ -478,8 +521,14 @@ function orderPredictedItem() {
 // CONEXIÓN WEBSOCKET Y SEGUIMIENTO EN TIEMPO REAL
 // ==========================================================================
 function connectClientWebSocket() {
+    const token = getOrdersApiToken();
+    if (!token) {
+        console.info("ORDERS_API_TOKEN no configurado en sessionStorage; WebSocket /ws en espera.");
+        return;
+    }
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = location.host ? `${wsProto}//${location.host}/ws` : "ws://127.0.0.1:8080/ws";
+    const baseWsUrl = location.host ? `${wsProto}//${location.host}/ws` : "ws://127.0.0.1:8080/ws";
+    const wsUrl = `${baseWsUrl}?token=${encodeURIComponent(token)}`;
     
     socket = new WebSocket(wsUrl);
 
@@ -515,7 +564,9 @@ function connectClientWebSocket() {
     };
 
     socket.onclose = () => {
-        setTimeout(connectClientWebSocket, 5000);
+        if (getOrdersApiToken()) {
+            setTimeout(connectClientWebSocket, 5000);
+        }
     };
 }
 
@@ -585,8 +636,20 @@ function updateUserUI() {
 
 async function loadUserOrders() {
     try {
-        const response = await fetch("/api/orders");
+        const response = await fetch("/api/orders", {
+            headers: buildOrdersAuthHeaders({}, { promptIfMissing: true })
+        });
+        if (response.status === 401) {
+            clearOrdersApiToken();
+            return;
+        }
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
         const allOrders = await response.json();
+        if (!socket || socket.readyState === WebSocket.CLOSED) {
+            connectClientWebSocket();
+        }
         // Filtrar solo las del cliente autenticado
         userOrders = allOrders.filter(o => o.customer_email.toLowerCase() === currentUser.email.toLowerCase());
         

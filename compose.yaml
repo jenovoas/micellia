@@ -42,6 +42,9 @@ services:
       DATABASE_URL: postgresql://micelia:micelia_prod_secret_change_me@micelia-db:5432/micelia
       REDIS_URL: redis://micelia-redis:6379/
       PORT: 8080
+      # Puerto TCP 4000 (telemetría Yatra S60 sin autenticación): restringido a loopback y no publicado en ports.
+      # Si futuros nodos IoT en micelia-net requieren acceso interno, ajustar TCP_BIND_ADDR explícitamente sin exponer ports al host.
+      TCP_BIND_ADDR: 127.0.0.1
       TCP_PORT: 4000
       STATIC_DIR: /app/dashboard
       ORDERS_API_TOKEN: ${ORDERS_API_TOKEN:-}
