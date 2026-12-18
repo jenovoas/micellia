@@ -2429,7 +2429,7 @@ body.no-animations *::after {
     margin: 5rem auto 3rem auto;
     padding: 0 2rem;
     display: grid;
-    grid-template-columns: 1.4fr 1fr;
+    grid-template-columns: 1fr;
     gap: 2rem;
 }
 

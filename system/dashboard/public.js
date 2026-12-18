@@ -2,6 +2,7 @@
 
 // State global del Carrito y Usuario
 let cart = [];
+let catalog = []; // Productos y precios publicados por /api/store/catalog
 let currentUser = null;
 let userOrders = []; // Órdenes del usuario logueado
 let socket = null;
@@ -62,6 +63,55 @@ async function initPortalSession() {
     } catch (_) {
         currentUser = null;
     }
+}
+
+function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function formatClp(amount) {
+    return `$${amount.toLocaleString("es-CL")} CLP`;
+}
+
+function findProduct(id) {
+    return catalog.find(p => p.id === id);
+}
+
+async function loadCatalog() {
+    const grid = document.getElementById("products-grid");
+    try {
+        const res = await fetch(`/api/store/catalog?tenant_id=${encodeURIComponent(getStoreTenantId())}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        catalog = (await res.json()).products;
+        renderProducts();
+        const activeTab = document.querySelector(".lifestyle-tab.active");
+        if (activeTab) switchLifestyle(activeTab.getAttribute("data-tab"));
+    } catch (err) {
+        console.error("Error al cargar el catálogo:", err);
+        if (grid) grid.innerHTML = `<p style="color: var(--text-muted-dark);">No se pudo cargar el catálogo. Recarga la página para intentarlo de nuevo.</p>`;
+    }
+}
+
+function renderProducts() {
+    const grid = document.getElementById("products-grid");
+    if (!grid) return;
+    grid.innerHTML = catalog.map(p => {
+        const badgeStyle = p.variant === "rosada" ? ` style="background: rgba(220, 80, 120, 0.15); color: #ff6b8b; border-color: rgba(220, 80, 120, 0.3);"` : "";
+        const b2b = p.variant === "b2b" ? " B2B" : "";
+        return `
+            <div class="product-card${b2b}">
+                ${p.badge ? `<div class="product-badge${b2b}"${badgeStyle}>${escapeHtml(p.badge)}</div>` : ""}
+                <div class="product-image">
+                    <img src="${escapeHtml(p.image)}" alt="${escapeHtml(p.alt)}">
+                </div>
+                <h3>${escapeHtml(p.title)}</h3>
+                <p style="font-size: 0.85rem; color: var(--bg-dark-forest); font-weight: 600; margin-bottom: 0.5rem; font-family: var(--font-display);">${escapeHtml(p.highlight)}</p>
+                <p class="price">${formatClp(p.price)}${p.unit ? ` <small>/${escapeHtml(p.unit)}</small>` : ""}</p>
+                <p class="desc">${escapeHtml(p.description)}</p>
+                <button class="btn ${p.variant === "b2b" ? "btn-secondary" : "btn-primary"} add-to-cart-btn" data-id="${escapeHtml(p.id)}">${escapeHtml(p.button)}</button>
+            </div>
+        `;
+    }).join("");
 }
 
 // Base de Datos de Artículos (Camino Micelia)
@@ -183,9 +233,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const checkoutModal = document.getElementById("checkout-modal");
     const checkoutForm = document.getElementById("checkout-form");
     
-    const paymentModal = document.getElementById("payment-modal");
-    const paymentForm = document.getElementById("payment-form");
-
     const loginNavBtn = document.getElementById("login-nav-btn");
     const profileNavContainer = document.getElementById("profile-nav-container");
     const loginForm = document.getElementById("login-form");
@@ -199,6 +246,7 @@ document.addEventListener("DOMContentLoaded", () => {
             e.preventDefault();
             const modal = document.getElementById("login-modal");
             if (modal) modal.classList.add("open");
+            else window.location.href = "index.html#acceso";
         });
     });
 
@@ -210,6 +258,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 openProfileModal();
             }
         });
+    }
+
+    if (window.location.hash === "#acceso") {
+        document.getElementById("login-modal")?.classList.add("open");
     }
 
     // Abrir / Cerrar Carrito
@@ -228,103 +280,67 @@ document.addEventListener("DOMContentLoaded", () => {
     if (closeCartBtn) closeCartBtn.addEventListener("click", closeCart);
     if (cartBackdrop) cartBackdrop.addEventListener("click", closeCart);
 
-    // Añadir al Carrito
-    const addBtns = document.querySelectorAll(".add-to-cart-btn");
-    addBtns.forEach(btn => {
-        btn.addEventListener("click", (e) => {
-            const id = btn.getAttribute("data-id");
-            const name = btn.getAttribute("data-name");
-            const price = parseInt(btn.getAttribute("data-price"));
-            
-            addToCart(id, name, price);
+    // Añadir al Carrito (las tarjetas se crean al cargar el catálogo)
+    const productsGrid = document.getElementById("products-grid");
+    if (productsGrid) {
+        productsGrid.addEventListener("click", (e) => {
+            const btn = e.target.closest(".add-to-cart-btn");
+            if (!btn) return;
+            addToCart(btn.getAttribute("data-id"));
             if (cartSidebar) cartSidebar.classList.add("open");
             if (cartBackdrop) cartBackdrop.classList.add("open");
         });
-    });
-
-    // Checkout Form Submit -> Abrir Pago
-    if (checkoutForm) {
-        checkoutForm.addEventListener("submit", (e) => {
-            e.preventDefault();
-            if (checkoutModal) checkoutModal.classList.remove("open");
-            
-            const total = calculateTotal();
-            const amtText = document.getElementById("payment-amount-text");
-            if (amtText) amtText.textContent = `$${total.toLocaleString("es-CL")} CLP`;
-            
-            if (paymentModal) paymentModal.classList.add("open");
-        });
     }
+    loadCatalog();
 
-    // Envío del Pago -> Registrar Pedido en Cortex
-    if (paymentForm) {
-        paymentForm.addEventListener("submit", async (e) => {
+    // Registrar el pedido en Cortex. El total lo calcula el servidor.
+    if (checkoutForm) {
+        checkoutForm.addEventListener("submit", async (e) => {
             e.preventDefault();
-            
-            paymentForm.style.display = "none";
-            const processing = document.getElementById("payment-processing");
-            if (processing) processing.style.display = "block";
-    
-            const nameInput = document.getElementById("checkout-name");
-            const emailInput = document.getElementById("checkout-email");
-            const addressInput = document.getElementById("checkout-address");
-            
-            const name = nameInput ? nameInput.value : "";
-            const email = emailInput ? emailInput.value : "";
-            const address = addressInput ? addressInput.value : "";
-            
-            const itemsList = cart.map(item => `${item.name} x${item.quantity}`).join(", ");
-            const total = calculateTotal();
-    
+
+            const value = id => document.getElementById(id)?.value.trim() || "";
+            const errorBox = document.getElementById("checkout-error");
+            const submitBtn = document.getElementById("submit-order-btn");
             const orderPayload = {
                 tenant_id: getStoreTenantId(),
-                customer_name: name,
-                customer_email: email,
-                items: `${itemsList} (Despacho: ${address})`,
-                total_amount: total
+                customer_name: value("checkout-name"),
+                customer_email: value("checkout-email"),
+                customer_phone: value("checkout-phone"),
+                delivery_address: value("checkout-address"),
+                lines: cart.map(item => ({ product_id: item.id, quantity: item.quantity }))
             };
-    
-            // Enviar pedido al checkout público multi-tenant de Cortex
-            setTimeout(async () => {
-                try {
-                    const response = await fetch("/api/store/checkout", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify(orderPayload)
-                    });
-                    if (!response.ok) {
-                        throw new Error(`HTTP ${response.status}`);
-                    }
-                    
-                    const resData = await response.json();
-                    
-                    if (processing) processing.style.display = "none";
-                    const successDiv = document.getElementById("payment-success");
-                    if (successDiv) successDiv.style.display = "block";
-                    
-                    const hashText = document.getElementById("sig-hash-text");
-                    const signatureVal = resData.signature || "sha256:error_firma";
-                    if (hashText) {
-                        hashText.textContent = `Pedido #${resData.id} (${resData.tenant_id}) · ${signatureVal}`;
-                    }
-                    
-                    // Asignar lote dinámico para pasaporte de cosecha
-                    setupHarvestPassportLink(signatureVal);
-                    
-                    // Si el usuario está autenticado en el portal, refrescar sus órdenes
-                    if (currentUser) {
-                        await loadUserOrders();
-                    }
-                    
-                } catch (err) {
-                    console.error("Error al enviar pedido a Cortex:", err);
-                    if (processing) processing.style.display = "none";
-                    const successDiv = document.getElementById("payment-success");
-                    if (successDiv) successDiv.style.display = "block";
-                    const hashText = document.getElementById("sig-hash-text");
-                    if (hashText) hashText.textContent = "Error conectando con Cortex para registrar el pedido.";
+
+            errorBox.style.display = "none";
+            submitBtn.disabled = true;
+            try {
+                const response = await fetch("/api/store/checkout", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(orderPayload)
+                });
+                const data = await response.json().catch(() => null);
+                if (!response.ok || data?.status !== "success" || !data.id) {
+                    throw new Error(data?.message || `HTTP ${response.status}`);
                 }
-            }, 800);
+
+                if (checkoutModal) checkoutModal.classList.remove("open");
+                document.getElementById("order-result-title").textContent = `Pedido #${data.id} registrado`;
+                document.getElementById("order-result-total").textContent = `Total: ${formatClp(data.total_amount)}`;
+                document.getElementById("sig-hash-text").textContent = data.signature;
+                document.getElementById("order-result-modal").classList.add("open");
+                cart = [];
+                renderCart();
+
+                if (currentUser) {
+                    await loadUserOrders();
+                }
+            } catch (err) {
+                console.error("Error al enviar pedido a Cortex:", err);
+                errorBox.textContent = "No pudimos confirmar el registro de tu pedido. Tu carrito se conserva; inténtalo nuevamente.";
+                errorBox.style.display = "block";
+            } finally {
+                submitBtn.disabled = false;
+            }
         });
     }
 
@@ -364,9 +380,9 @@ document.addEventListener("DOMContentLoaded", () => {
                 }
                 const order = await res.json();
                 resultBox.innerHTML = `
-                    <div><strong>Pedido #${order.id}</strong> (${order.tenant_id})</div>
-                    <div>Estado: <strong style="color: var(--accent-gold);">${order.status}</strong></div>
-                    <div>Detalle: ${order.items}</div>
+                    <div><strong>Pedido #${order.id}</strong> (${escapeHtml(order.tenant_id)})</div>
+                    <div>Estado: <strong style="color: var(--accent-gold);">${escapeHtml(order.status)}</strong></div>
+                    <div>Detalle: ${escapeHtml(order.items)}</div>
                     <div style="font-family: monospace; font-size: 0.75rem; word-break: break-all; margin-top: 0.4rem;">Firma: ${order.signature}</div>
                 `;
             } catch (_) {
@@ -385,68 +401,17 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 // ==========================================================================
-// PREDICCIÓN DE APRENDIZAJE AUTOMÁTICO (ML CLIENTE)
+// RECOMENDACIONES SEGÚN LOS PEDIDOS DEL USUARIO
 // ==========================================================================
-function runMLPrediction() {
-    const mlText = document.getElementById("ml-prediction-text");
-    const mlActionContainer = document.getElementById("ml-action-container");
+function renderHabits() {
+    const container = document.getElementById("profile-habits-container");
+    if (!currentUser || !container) return;
 
-    if (!currentUser) {
-        mlText.textContent = "Inicia sesión para entrenar el modelo de predicción de consumo.";
-        mlActionContainer.style.display = "none";
-        return;
-    }
-
-    // Filtrar órdenes de este usuario
     const myOrders = userOrders.filter(o => o.customer_email.toLowerCase() === currentUser.email.toLowerCase());
-
     if (myOrders.length === 0) {
-        mlText.textContent = "No hay compras registradas para este perfil. Compra una caja para iniciar el entrenamiento del modelo de consumo.";
-        mlActionContainer.style.display = "none";
+        container.style.display = "none";
         return;
     }
-
-    // Algoritmo ML de Consumo Micológico:
-    // 1. Cada 500g de setas ostra frescas rinde aproximadamente 7 días para un consumidor moderado.
-    // 2. Cada 1kg rinde 14 días.
-    // 3. Suscripción HORECA rinde 7 días por entrega semanal.
-    let totalEstimatedDays = 0;
-    
-    myOrders.forEach(order => {
-        const desc = order.items.toLowerCase();
-        if (desc.includes("500g")) {
-            totalEstimatedDays += 7;
-        } else if (desc.includes("1kg")) {
-            totalEstimatedDays += 14;
-        } else if (desc.includes("horeca")) {
-            totalEstimatedDays += 28; // Duración mensual de la suscripción
-        } else {
-            totalEstimatedDays += 7; // Por defecto
-        }
-    });
-
-    // Ajustar por frecuencia de compra
-    const lastOrder = myOrders[0]; // Orden más reciente
-    const lastOrderDate = new Date(lastOrder.timestamp || new Date());
-    
-    // Predicción de próxima compra (fecha en la que se agotará)
-    const nextOrderDate = new Date(lastOrderDate.getTime());
-    nextOrderDate.setDate(nextOrderDate.getDate() + Math.max(7, Math.round(totalEstimatedDays / myOrders.length)));
-
-    const today = new Date();
-    const diffTime = nextOrderDate - today;
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
-    const options = { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' };
-    const dateStr = nextOrderDate.toLocaleDateString('es-CL', options);
-
-    if (diffDays <= 0) {
-        mlText.innerHTML = `<strong>Predicción:</strong> Estimamos que tus setas ostra se agotaron hace ${Math.abs(diffDays)} días.<br>Te sugerimos reabastecer tu despensa con una nueva caja para mantener una alimentación balanceada.`;
-    } else {
-        mlText.innerHTML = `<strong>Predicción Cortex ML:</strong> Basado en tu ritmo histórico, tu caja actual de setas se agotará en <strong>${diffDays} días</strong>.<br>Te sugerimos programar tu próximo despacho para el: <strong>${dateStr}</strong>.`;
-    }
-    
-    mlActionContainer.style.display = "block";
 
     // Determinar hábito / perfil de consumo y personalizar contenido
     let kitCount = 0;
@@ -507,32 +472,6 @@ function runMLPrediction() {
     }
 }
 
-function orderPredictedItem() {
-    // Busca el último item que compró para sugerir el mismo
-    const myOrders = userOrders.filter(o => o.customer_email.toLowerCase() === currentUser.email.toLowerCase());
-    let name = "Hongo Ostra Fresco 500g";
-    let price = 4500;
-    let id = "1";
-
-    if (myOrders.length > 0) {
-        const last = myOrders[0].items.toLowerCase();
-        if (last.includes("1kg")) {
-            name = "Hongo Ostra Fresco 1kg";
-            price = 8000;
-            id = "2";
-        } else if (last.includes("horeca")) {
-            name = "Suscripción HORECA";
-            price = 25000;
-            id = "3";
-        }
-    }
-
-    closeProfileModal();
-    addToCart(id, name, price);
-    document.getElementById("cart-sidebar").classList.add("open");
-    document.getElementById("cart-backdrop").classList.add("open");
-}
-
 // ==========================================================================
 // CONEXIÓN WEBSOCKET Y SEGUIMIENTO EN TIEMPO REAL
 // ==========================================================================
@@ -569,9 +508,6 @@ function connectClientWebSocket() {
                 if (currentUser && data.customer_name.toLowerCase().includes(currentUser.name.toLowerCase())) {
                     loadUserOrders();
                 }
-            } else if (data.cell_id) {
-                // Si es actualización de sensor, actualizar el panel de estudio si está abierto
-                updateLiveTelemetryStudy(data.temp_raw / 216000, data.hum_raw / 216000, data.co2_raw / 216000);
             }
         } catch (e) {
             console.error("Error procesando mensaje WebSocket en cliente:", e);
@@ -633,7 +569,7 @@ async function loadUserOrders() {
         const profileModal = document.getElementById("profile-modal");
         if (profileModal && profileModal.classList.contains("open")) {
             renderProfileOrders();
-            runMLPrediction();
+            renderHabits();
         }
     } catch (e) {
         console.error("Error al cargar pedidos del usuario:", e);
@@ -653,7 +589,7 @@ function renderProfileOrders() {
         let progressPercent = 0;
         let step1 = "", step2 = "", step3 = "", step4 = "";
 
-        const status = order.status || "Procesando";
+        const status = order.status || "Pendiente de pago";
 
         if (status === "Procesando") {
             progressPercent = 5;
@@ -681,7 +617,8 @@ function renderProfileOrders() {
                     <span>Pedido #${order.id} • ${new Date(order.timestamp).toLocaleDateString('es-CL')}</span>
                     <span style="color: var(--accent-gold); font-weight: 600;">$${order.total_amount.toLocaleString("es-CL")} CLP</span>
                 </div>
-                <div style="font-weight: 500; font-size: 0.95rem;">${order.items.split(" (Despacho:")[0]}</div>
+                <div style="font-weight: 500; font-size: 0.95rem;">${escapeHtml(order.items.split(" (Despacho:")[0])}</div>
+                <div style="font-size: 0.85rem;">Estado: <strong style="color: var(--accent-gold);">${escapeHtml(order.status)}</strong></div>
                 
                 <!-- Línea de seguimiento / Timeline -->
                 <div class="delivery-timeline-container" style="position: relative; margin-top: 1rem; padding-bottom: 0.5rem;">
@@ -741,14 +678,19 @@ function renderProfileOrders() {
 // ==========================================================================
 
 function openProfileModal() {
-    document.getElementById("profile-modal").classList.add("open");
+    const modal = document.getElementById("profile-modal");
+    if (!modal) {
+        window.location.href = "index.html";
+        return;
+    }
+    modal.classList.add("open");
     
     // Cargar datos
     document.getElementById("profile-user-name").textContent = currentUser.name;
     document.getElementById("profile-user-email").textContent = currentUser.email;
     
     renderProfileOrders();
-    runMLPrediction();
+    renderHabits();
 }
 
 function closeProfileModal() {
@@ -781,238 +723,26 @@ function openArticleModal(id) {
 }
 
 function closeArticleModal() {
-    isTelemetryStudyOpen = false; // Asegurar apagar bandera si era telemetría
     document.getElementById("article-modal").classList.remove("open");
-}
-
-// ==========================================================================
-// BITÁCORA Y HISTORIAL DE SENSORES EN VIVO (SENSORES CLIENTE)
-// ==========================================================================
-let telemetryHistory = [];
-let isTelemetryStudyOpen = false;
-
-function generateTelemetryHash(temp, hum, co2, timeStr) {
-    const seed = `${temp.toFixed(2)}-${hum.toFixed(2)}-${Math.round(co2)}-${timeStr}-truthsync-micelia`;
-    let hash = 0;
-    for (let i = 0; i < seed.length; i++) {
-        hash = (hash << 5) - hash + seed.charCodeAt(i);
-        hash |= 0;
-    }
-    const hex = Math.abs(hash).toString(16).padEnd(8, '0') + Math.abs(hash * 31).toString(16).padEnd(8, '0');
-    return `0x${hex.substring(0, 8)}...${hex.substring(hex.length - 4)}`;
-}
-
-function openTelemetryStudyModal() {
-    isTelemetryStudyOpen = true;
-    
-    const container = document.getElementById("article-content");
-    container.innerHTML = `
-        <div class="article-content-body">
-            <span class="metadata">Historial de logs • Camino del Micelio</span>
-            <h1>Bitácora de Sensores y Cultivo Autónomo</h1>
-            <p style="color: var(--text-muted); font-size: 0.95rem; margin-bottom: 1.5rem;">Audita el registro de telemetría de temperatura, humedad y CO₂ de nuestras cámaras en base sexagesimal (s60) firmados criptográficamente en TruthSync.</p>
-            
-            <div class="telemetry-study-dashboard" style="display: flex; flex-direction: column; gap: 1.5rem; margin-top: 1.5rem;">
-                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1rem;">
-                    <div style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05); padding: 1.25rem; border-radius: 12px; text-align: center;">
-                        <span style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 0.5rem;">Temperatura Celular</span>
-                        <strong style="font-size: 1.6rem; color: var(--accent-gold);" id="telemetry-temp">19.50 °C</strong>
-                    </div>
-                    <div style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05); padding: 1.25rem; border-radius: 12px; text-align: center;">
-                        <span style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 0.5rem;">Humedad Relativa</span>
-                        <strong style="font-size: 1.6rem; color: var(--accent-green-light);" id="telemetry-hum">92.15 %</strong>
-                    </div>
-                    <div style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05); padding: 1.25rem; border-radius: 12px; text-align: center;">
-                        <span style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 0.5rem;">CO₂ Ambiental</span>
-                        <strong style="font-size: 1.6rem; color: var(--text-primary);" id="telemetry-co2">780 ppm</strong>
-                    </div>
-                </div>
-                
-                <!-- Gráfico de Fluctuación -->
-                <div style="background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.05); padding: 1.5rem; border-radius: 16px;">
-                    <h4 style="margin: 0 0 1rem 0; font-size: 0.95rem; color: var(--accent-gold); display: flex; align-items: center; gap: 0.5rem; font-family: var(--font-display);">
-                        <span class="material-symbols-outlined" style="font-size: 1.2rem;">timeline</span>
-                        Gráfico de Fluctuación de Humedad (%) y Temperatura (°C)
-                    </h4>
-                    <div id="telemetry-live-chart" style="width: 100%; height: 140px; display: flex; align-items: flex-end; justify-content: space-between; border-left: 2px solid rgba(255,255,255,0.08); border-bottom: 2px solid rgba(255,255,255,0.08); padding-left: 10px; position: relative;">
-                        <!-- Puntos de gráfico cargados dinámicamente -->
-                        <div style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: var(--text-muted); font-size: 0.85rem;" id="chart-waiting-msg">
-                            Esperando lecturas de sensores...
-                        </div>
-                    </div>
-                    <div style="display: flex; justify-content: center; gap: 2rem; font-size: 0.8rem; margin-top: 1rem;">
-                        <span style="display: flex; align-items: center; gap: 0.5rem;"><span style="width: 10px; height: 10px; background: rgba(90,164,105,0.3); border-radius: 2px;"></span>Humedad (%)</span>
-                        <span style="display: flex; align-items: center; gap: 0.5rem;"><span style="width: 8px; height: 8px; background: var(--accent-gold); border-radius: 50%;"></span>Temperatura (°C)</span>
-                    </div>
-                </div>
-
-                <!-- Tabla de Logs Científicos -->
-                <div style="background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.05); padding: 1.5rem; border-radius: 16px;">
-                    <h4 style="margin: 0 0 1rem 0; font-size: 0.95rem; color: var(--accent-gold); display: flex; align-items: center; gap: 0.5rem; font-family: var(--font-display);">
-                        <span class="material-symbols-outlined" style="font-size: 1.2rem;">dataset</span>
-                        Registro Histórico de Logs (Yatra S60 / TruthSync)
-                    </h4>
-                    <div style="overflow-x: auto; max-height: 250px;">
-                        <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem; text-align: left;">
-                            <thead>
-                                <tr style="border-bottom: 1px solid rgba(255,255,255,0.1); color: var(--text-muted);">
-                                    <th style="padding: 0.5rem;">Hora</th>
-                                    <th style="padding: 0.5rem;">Temperatura (°C)</th>
-                                    <th style="padding: 0.5rem;">Humedad (%)</th>
-                                    <th style="padding: 0.5rem;">CO₂ (ppm)</th>
-                                    <th style="padding: 0.5rem;">Firma Ledger</th>
-                                    <th style="padding: 0.5rem;">Estado</th>
-                                </tr>
-                            </thead>
-                            <tbody id="telemetry-logs-tbody">
-                                <!-- Se poblará de forma dinámica -->
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
-        </div>
-    `;
-    
-    document.getElementById("article-modal").classList.add("open");
-    
-    // Iniciar con datos de simulación si la conexión no ha enviado nada aún
-    if (telemetryHistory.length === 0) {
-        let baseTime = Date.now() - 12 * 60000;
-        for (let i = 0; i < 12; i++) {
-            const temp = 18 + Math.random() * 3;
-            const hum = 88 + Math.random() * 6;
-            const co2 = 700 + Math.random() * 200;
-            const time = new Date(baseTime + i * 5000);
-            const timeStr = time.toTimeString().split(' ')[0];
-            
-            telemetryHistory.push({
-                temp,
-                hum,
-                co2,
-                rawTemp: Math.round(temp * 216000),
-                rawHum: Math.round(hum * 216000),
-                rawCo2: Math.round(co2 * 216000),
-                timeStr,
-                hash: generateTelemetryHash(temp, hum, co2, timeStr),
-                status: (hum >= 85 && hum <= 95 && co2 < 900) ? "Óptimo" : "Alerta"
-            });
-        }
-    }
-    
-    renderTelemetryChart();
-    renderTelemetryLogsTable();
-}
-
-function updateLiveTelemetryStudy(temp, hum, co2) {
-    if (!isTelemetryStudyOpen) return;
-
-    // Actualizar valores en pantalla
-    const tempEl = document.getElementById("telemetry-temp");
-    const humEl = document.getElementById("telemetry-hum");
-    const co2El = document.getElementById("telemetry-co2");
-
-    if (tempEl) tempEl.textContent = `${temp.toFixed(2)} °C`;
-    if (humEl) humEl.textContent = `${hum.toFixed(2)} %`;
-    if (co2El) co2El.textContent = `${Math.round(co2)} ppm`;
-
-    // Ocultar mensaje de espera
-    const waiting = document.getElementById("chart-waiting-msg");
-    if (waiting) waiting.style.display = "none";
-
-    const timeStr = new Date().toTimeString().split(' ')[0];
-    
-    // Registrar en histórico
-    telemetryHistory.push({
-        temp,
-        hum,
-        co2,
-        rawTemp: Math.round(temp * 216000),
-        rawHum: Math.round(hum * 216000),
-        rawCo2: Math.round(co2 * 216000),
-        timeStr,
-        hash: generateTelemetryHash(temp, hum, co2, timeStr),
-        status: (hum >= 85 && hum <= 95 && co2 < 900) ? "Óptimo" : "Alerta"
-    });
-    
-    if (telemetryHistory.length > 20) {
-        telemetryHistory.shift();
-    }
-
-    renderTelemetryChart();
-    renderTelemetryLogsTable();
-}
-
-function renderTelemetryChart() {
-    const chart = document.getElementById("telemetry-live-chart");
-    if (!chart) return;
-
-    let html = "";
-    telemetryHistory.slice(-15).forEach((pt) => {
-        const humHeight = (pt.hum / 100) * 85; 
-        const tempHeight = (pt.temp / 30) * 85; 
-        
-        html += `
-            <div style="flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; position: relative;">
-                <!-- Barra Humedad -->
-                <div style="width: 14px; height: ${humHeight}%; background: rgba(90, 164, 105, 0.2); border-radius: 4px 4px 0 0; position: absolute; bottom: 0; z-index: 1;"></div>
-                
-                <!-- Nodo Temperatura -->
-                <div style="width: 8px; height: 8px; background: var(--accent-gold); border-radius: 50%; position: absolute; bottom: ${tempHeight}%; z-index: 2; box-shadow: 0 0 8px var(--accent-gold);"></div>
-            </div>
-        `;
-    });
-    chart.innerHTML = html;
-}
-
-function renderTelemetryLogsTable() {
-    const tbody = document.getElementById("telemetry-logs-tbody");
-    if (!tbody) return;
-
-    let html = "";
-    [...telemetryHistory].reverse().forEach((pt) => {
-        const statusColor = pt.status === "Óptimo" ? "#5aa469" : "#ff5e5e";
-        html += `
-            <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 0.6rem 0.5rem; font-family: monospace;">${pt.timeStr}</td>
-                <td style="padding: 0.6rem 0.5rem;">${pt.temp.toFixed(2)}°C <span style="font-size: 0.7rem; color: var(--text-muted); display: block;">(s60: ${pt.rawTemp.toLocaleString()})</span></td>
-                <td style="padding: 0.6rem 0.5rem;">${pt.hum.toFixed(2)}% <span style="font-size: 0.7rem; color: var(--text-muted); display: block;">(s60: ${pt.rawHum.toLocaleString()})</span></td>
-                <td style="padding: 0.6rem 0.5rem;">${Math.round(pt.co2)} ppm <span style="font-size: 0.7rem; color: var(--text-muted); display: block;">(s60: ${pt.rawCo2.toLocaleString()})</span></td>
-                <td style="padding: 0.6rem 0.5rem; font-family: monospace; color: var(--accent-gold);">${pt.hash}</td>
-                <td style="padding: 0.6rem 0.5rem; color: ${statusColor}; font-weight: 600;">${pt.status}</td>
-            </tr>
-        `;
-    });
-    tbody.innerHTML = html;
 }
 
 function closeCheckoutModal() {
     document.getElementById("checkout-modal").classList.remove("open");
 }
 
-function abortPayment() {
-    document.getElementById("payment-modal").classList.remove("open");
-    document.getElementById("payment-form").style.display = "block";
-    document.getElementById("payment-processing").style.display = "none";
-    document.getElementById("payment-success").style.display = "none";
-}
-
-function finishOrder() {
-    cart = [];
-    renderCart();
-    document.getElementById("payment-modal").classList.remove("open");
-    document.getElementById("payment-form").style.display = "block";
-    document.getElementById("payment-processing").style.display = "none";
-    document.getElementById("payment-success").style.display = "none";
+function closeOrderResult() {
+    document.getElementById("order-result-modal").classList.remove("open");
 }
 
 // Auxiliares del Carrito
-function addToCart(id, name, price) {
+function addToCart(id) {
+    const product = findProduct(id);
+    if (!product) return;
     const existing = cart.find(item => item.id === id);
     if (existing) {
         existing.quantity += 1;
     } else {
-        cart.push({ id, name, price, quantity: 1 });
+        cart.push({ id, name: product.name, price: product.price, quantity: 1 });
     }
     renderCart();
 }
@@ -1037,27 +767,19 @@ function renderCart() {
     const countBadge = document.querySelector(".cart-count");
     const totalPriceText = document.getElementById("cart-total-price");
     const checkoutBtn = document.getElementById("checkout-btn");
-    const waBtn = document.getElementById("whatsapp-order-btn");
     
     const totalItems = cart.reduce((sum, item) => sum + item.quantity, 0);
-    countBadge.textContent = totalItems;
+    if (countBadge) countBadge.textContent = totalItems;
+    if (!container) return;
     
     if (cart.length === 0) {
         container.innerHTML = `<div class="empty-cart-message">El carrito está vacío.</div>`;
         totalPriceText.textContent = "$0 CLP";
         checkoutBtn.disabled = true;
-        if (waBtn) {
-            waBtn.style.opacity = "0.6";
-            waBtn.style.cursor = "not-allowed";
-        }
         return;
     }
     
     checkoutBtn.disabled = false;
-    if (waBtn) {
-        waBtn.style.opacity = "1";
-        waBtn.style.cursor = "pointer";
-    }
     
     let html = "";
     
@@ -1090,56 +812,35 @@ const LIFESTYLES = {
         title: "Nutrición de Alto Rendimiento y Recuperación",
         desc: "Las setas ostra aportan hasta un 30% de proteínas puras en base seca, conteniendo todos los aminoácidos esenciales necesarios para la reparación de tejido muscular sin aportar grasas ni colesterol. Además, son ricas en potasio (previene calambres) y beta-glucanos que mitigan la inflamación posentrenamiento.",
         tip: "Saltea 150g de hongos ostra a fuego alto con espinaca y ajo. Consúmelos junto a tu carbohidrato favorito dentro de la ventana de 45 minutos posentrenamiento para una síntesis proteica óptima.",
-        product: "Suscripción HORECA / Deportista (Entregas Semanales)",
-        price: "$25.000 / mes",
-        prodId: "3",
-        prodName: "Suscripción HORECA",
-        prodPrice: 25000,
+        productId: "suscripcion-horeca",
         image: "athlete_mushrooms.png"
     },
     "tercera-edad": {
         title: "Bienestar Digestivo, Cardiovascular y Vitalidad",
         desc: "El hongo ostra posee una textura blanda idónea para adultos mayores, facilitando la masticación en comparación con carnes duras. Son ricos en lovastatina natural que regula el colesterol, bajísimos en sodio para el cuidado de la presión arterial, y contienen complejo B para el mantenimiento del tono celular.",
         tip: "Licúa hongos ostra previamente salteados con papas nativas cocidas, un toque de leche descremada y nuez moscada para una crema reconfortante, nutritiva y de facilísima digestión.",
-        product: "Caja de Hongo Ostra Fresco 500g",
-        price: "$4.500",
-        prodId: "1",
-        prodName: "Hongo Ostra Fresco 500g",
-        prodPrice: 4500,
-        whatsappLink: true,
+        productId: "ostra-500",
         image: "soup_mushrooms.png"
     },
     naturalistas: {
         title: "Consumo Consciente y Ecología Circular",
         desc: "Micelia cultiva sin pesticidas ni fertilizantes químicos sintéticos. Reutilizamos subproductos de la paja de trigo y aserrín local, y envasamos en recipientes compostables biodegradables de celulosa agrícola. Apoyas de forma directa a la soberanía alimentaria de la Provincia de Arauco.",
         tip: "No deseches la caja de cartón ni las virutas de madera; incorpóralas directamente a tu compostera doméstica. Se degradarán en un abono excelente rico en nitrógeno en pocas semanas.",
-        product: "Caja de Hongo Ostra Fresco 1kg (Cero Plástico)",
-        price: "$8.000",
-        prodId: "2",
-        prodName: "Hongo Ostra Fresco 1kg",
-        prodPrice: 8000,
+        productId: "ostra-1kg",
         image: "eco_packaging.png"
     },
     gourmet: {
         title: "Experiencia Gourmet y Texturas Únicas",
         desc: "Ideal para chefs y entusiastas de la gastronomía. El hongo ostra posee fibras longitudinales perfectas para imitar cortes de carne deshilachada. Al caramelizarse con calor directo, desarrolla notas de sabor umami complejas que realzan risottos, salsas y pastas.",
         tip: "Deshilacha las setas a mano en tiras delgadas. Ponlas en una sartén precalentada muy caliente con aceite de oliva. No las muevas por 2 minutos para sellar los bordes, voltea una vez, agrega mantequilla y sal al final.",
-        product: "Caja de Hongo Ostra Fresco 1kg (Pack de Chef)",
-        price: "$8.000",
-        prodId: "2",
-        prodName: "Hongo Ostra Fresco 1kg",
-        prodPrice: 8000,
+        productId: "ostra-1kg",
         image: "cooking_mushrooms.png"
     },
     familias: {
         title: "Ciencia en Casa y Aprendizaje STEM",
         desc: "Fomenta la curiosidad y la alimentación saludable en los niños. Una oportunidad didáctica para ver el crecimiento exponencial de los hongos (¡doblan su tamaño cada 24 horas!) y enseñarles sobre la importancia biológica del Reino Fungi en la descomposición forestal.",
         tip: "Coloca el kit en un rincón ventilado de la cocina lejos de la luz solar directa. Deja que tus hijos pulvericen agua dos veces al día y lleven un registro del crecimiento diario para su bitácora escolar.",
-        product: "Kit de Autocultivo Educativo Micelia",
-        price: "$12.000",
-        prodId: "4",
-        prodName: "Kit de Autocultivo Educativo",
-        prodPrice: 12000,
+        productId: "kit-educativo",
         image: "family_harvest.png"
     }
 };
@@ -1159,21 +860,16 @@ function switchLifestyle(id) {
 
     const card = document.getElementById("lifestyle-content-card");
     
-    let btnHtml = "";
-    if (data.whatsappLink) {
-        btnHtml = `
-            <a href="https://wa.me/56912345678?text=Hola%20Micelia,%20quisiera%20pedir%20el%20Pack%20Adulto%20Mayor%20de%20setas%20de%20500g" target="_blank" class="btn btn-primary" style="display: inline-flex; align-items: center; gap: 0.5rem; background: #25d366; border-color: #25d366; text-decoration: none;">
-                <span class="material-symbols-outlined">chat</span>
-                Pedir por WhatsApp (Fácil)
-            </a>
-        `;
-    } else {
-        btnHtml = `
-            <button class="btn btn-primary" onclick="addToCart('${data.prodId}', '${data.prodName}', ${data.prodPrice})">
-                Añadir al Carrito
-            </button>
-        `;
-    }
+    const product = findProduct(data.productId);
+    const productHtml = product ? `
+                    <div>
+                        <span style="color: var(--text-muted); font-size: 0.85rem; display: block;">Producto Recomendado:</span>
+                        <strong style="font-size: 1.1rem; color: var(--text-primary);">${escapeHtml(product.name)}</strong>
+                        <span style="color: var(--accent-gold); font-weight: 600; margin-left: 0.5rem;">(${formatClp(product.price)}${product.unit ? ` /${escapeHtml(product.unit)}` : ""})</span>
+                    </div>
+                    <button class="btn btn-primary" onclick="addToCart('${escapeHtml(product.id)}')">
+                        Añadir al Carrito
+                    </button>` : "";
 
     card.innerHTML = `
         <div style="display: flex; gap: 2.5rem; flex-wrap: wrap;">
@@ -1193,12 +889,7 @@ function switchLifestyle(id) {
                 </div>
                 
                 <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1.5rem; border-top: 1px solid rgba(255,255,255,0.05); padding-top: 1.5rem; margin-top: auto;">
-                    <div>
-                        <span style="color: var(--text-muted); font-size: 0.85rem; display: block;">Producto Recomendado:</span>
-                        <strong style="font-size: 1.1rem; color: var(--text-primary);">${data.product}</strong>
-                        <span style="color: var(--accent-gold); font-weight: 600; margin-left: 0.5rem;">(${data.price})</span>
-                    </div>
-                    ${btnHtml}
+                    ${productHtml}
                 </div>
             </div>
             
@@ -1263,396 +954,7 @@ document.addEventListener("DOMContentLoaded", () => {
     document.querySelectorAll(".slider-arrow, .slider-dot").forEach(el => {
         el.addEventListener("click", resetSliderInterval);
     });
-    // Inyectar y configurar asistente de ventas en todas las páginas (Desactivado el bot antiguo)
-    // initSalesBotUI();
 });
-
-// ==========================================================================
-// BOTÓN DE DESPACHO / PEDIDO DE CARRITO POR WHATSAPP (IA AUTOMATIZADO)
-// ==========================================================================
-function requestWhatsAppOrder(event) {
-    if (event) event.preventDefault();
-    if (cart.length === 0) return;
-
-    const orderId = "MC-" + Math.floor(100000 + Math.random() * 900000);
-    const total = calculateTotal();
-    
-    let message = `¡Hola Micelia! 🍄 Quisiera realizar un pedido automatizado con IA para los siguientes productos del carrito:\n\n`;
-    
-    cart.forEach(item => {
-        message += `• ${item.quantity}x ${item.name} ($${(item.price * item.quantity).toLocaleString("es-CL")} CLP)\n`;
-    });
-    
-    message += `\n*Total Pedido:* $${total.toLocaleString("es-CL")} CLP.\n`;
-    message += `*Referencia de Pedido:* ${orderId}\n\n`;
-    message += `Quedo a la espera de que el bot de IA me tome los datos de envío. ¡Muchas gracias!`;
-
-    const encodedText = encodeURIComponent(message);
-    const whatsappUrl = `https://wa.me/56912345678?text=${encodedText}`;
-    
-    // Abrir WhatsApp en pestaña nueva
-    window.open(whatsappUrl, "_blank");
-}
-
-// ==========================================================================
-// ASISTENTE DE VENTAS FLOTANTE CON IA (SALES BOT)
-// ==========================================================================
-function initSalesBotUI() {
-    if (localStorage.getItem("sales-bot-muted") === "true") return;
-    if (document.getElementById("sales-bot-bubble")) return;
-
-    const bubble = document.createElement("div");
-    bubble.id = "sales-bot-bubble";
-    bubble.style.cssText = "position: fixed; bottom: 2rem; right: 2rem; width: 60px; height: 60px; background: var(--accent-gold); color: black; border-radius: 50%; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.4); z-index: 999; transition: transform 0.3s ease;";
-    bubble.innerHTML = `
-        <span class="material-symbols-outlined" style="font-size: 2.1rem; color: black; display: flex; align-items: center; justify-content: center;">smart_toy</span>
-        <span style="position: absolute; top: -2px; right: -2px; width: 12px; height: 12px; background: #25d366; border-radius: 50%; border: 2px solid var(--bg-dark);"></span>
-    `;
-    
-    bubble.addEventListener("mouseenter", () => bubble.style.transform = 'scale(1.06)');
-    bubble.addEventListener("mouseleave", () => bubble.style.transform = 'scale(1)');
-    bubble.addEventListener("click", toggleSalesBot);
-
-    const chat = document.createElement("div");
-    chat.id = "sales-bot-chat";
-    chat.style.cssText = "position: fixed; bottom: 6.5rem; right: 2rem; width: 340px; height: 450px; background: var(--bg-card); border: 1px solid rgba(255,255,255,0.08); border-radius: 20px; box-shadow: 0 15px 40px rgba(0,0,0,0.6); display: none; flex-direction: column; overflow: hidden; z-index: 1000; font-family: var(--font-body); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);";
-    chat.innerHTML = `
-        <!-- Chat Header -->
-        <div style="background: var(--bg-dark); padding: 1rem; border-bottom: 1px solid rgba(255,255,255,0.05); display: flex; align-items: center; justify-content: space-between;">
-            <div style="display: flex; align-items: center; gap: 0.5rem;">
-                <span class="material-symbols-outlined" style="color: var(--accent-gold); font-size: 1.5rem;">smart_toy</span>
-                <div>
-                    <strong style="color: var(--text-primary); font-size: 0.95rem; display: block;">Asistente Virtual Micelia</strong>
-                    <span style="color: #25d366; font-size: 0.72rem; display: flex; align-items: center; gap: 0.25rem;">
-                        <span style="width: 6px; height: 6px; background: #25d366; border-radius: 50%;"></span> En línea (IA)
-                    </span>
-                </div>
-            </div>
-            <div style="display: flex; align-items: center; gap: 0.75rem;">
-                <button onclick="muteSalesBot()" title="Silenciar asistente permanentemente (Dejarme en paz)" style="background: none; border: none; color: rgba(220, 80, 80, 0.75); cursor: pointer; display: flex; align-items: center; gap: 0.2rem; font-size: 0.75rem; font-family: var(--font-body); transition: color 0.3s; padding: 0.2rem;" onmouseover="this.style.color='#ff4b4b'" onmouseout="this.style.color='rgba(220, 80, 80, 0.75)'">
-                    <span class="material-symbols-outlined" style="font-size: 1.1rem;">volume_off</span>
-                    Silenciar
-                </button>
-                <button onclick="toggleSalesBot()" style="background: none; border: none; color: var(--text-muted); cursor: pointer; display: flex; align-items: center; padding: 0.2rem;">
-                    <span class="material-symbols-outlined" style="font-size: 1.2rem;">close</span>
-                </button>
-            </div>
-        </div>
-
-        <!-- Chat Messages -->
-        <div id="sales-bot-messages" style="flex: 1; padding: 1rem; overflow-y: auto; display: flex; flex-direction: column; gap: 1rem; background: rgba(0,0,0,0.15);">
-            <div style="background: rgba(255,255,255,0.03); padding: 0.8rem; border-radius: 12px 12px 12px 0; align-self: flex-start; max-width: 85%; font-size: 0.9rem; line-height: 1.4; color: var(--text-primary);">
-                ¡Hola! Soy el asistente de compras de Micelia. 🍄 ¿Quieres saber sobre nuestras setas ostra, recetas o prefieres que arme tu pedido para enviarlo directamente a WhatsApp?
-            </div>
-        </div>
-
-        <!-- Chat Input -->
-        <form id="sales-bot-form" onsubmit="handleSalesBotSubmit(event)" style="padding: 0.8rem; border-top: 1px solid rgba(255,255,255,0.05); display: flex; gap: 0.5rem; background: var(--bg-dark); margin: 0;">
-            <input type="text" id="sales-bot-input" placeholder="Pregúntame algo..." style="flex: 1; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); padding: 0.7rem 1rem; border-radius: 20px; color: var(--text-primary); font-size: 0.9rem; outline: none; transition: border 0.3s;" onfocus="this.style.borderColor='var(--accent-gold)'" onblur="this.style.borderColor='rgba(255,255,255,0.08)'">
-            <button type="submit" style="background: var(--accent-gold); border: none; width: 36px; height: 36px; border-radius: 50%; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: transform 0.2s;" onmouseover="this.style.transform='scale(1.05)'" onmouseout="this.style.transform='scale(1)'">
-                <span class="material-symbols-outlined" style="color: black; font-size: 1.2rem; transform: rotate(-45deg) translate(2px, -1px);">send</span>
-            </button>
-        </form>
-    `;
-
-    document.body.appendChild(bubble);
-    document.body.appendChild(chat);
-}
-
-function muteSalesBot() {
-    if (confirm("¿Deseas silenciar al asistente de IA permanentemente? No volverá a aparecer en ninguna página.")) {
-        localStorage.setItem("sales-bot-muted", "true");
-        const bubble = document.getElementById("sales-bot-bubble");
-        const chat = document.getElementById("sales-bot-chat");
-        if (bubble) bubble.remove();
-        if (chat) chat.remove();
-    }
-}
-
-function toggleSalesBot() {
-    const chat = document.getElementById("sales-bot-chat");
-    if (!chat) return;
-    
-    if (chat.style.display === "none" || chat.style.display === "") {
-        chat.style.display = "flex";
-        // Desplazarse al final del chat al abrir
-        const msgs = document.getElementById("sales-bot-messages");
-        if (msgs) msgs.scrollTop = msgs.scrollHeight;
-    } else {
-        chat.style.display = "none";
-    }
-}
-
-function handleSalesBotSubmit(event) {
-    if (event) event.preventDefault();
-    
-    const input = document.getElementById("sales-bot-input");
-    const msgsContainer = document.getElementById("sales-bot-messages");
-    if (!input || !msgsContainer || input.value.trim() === "") return;
-    
-    const userText = input.value.trim();
-    input.value = "";
-    
-    // 1. Mostrar mensaje del usuario
-    appendSalesBotMessage(userText, "user");
-    
-    // 2. Analizar respuesta de la IA (Simulación inteligente local)
-    setTimeout(() => {
-        const responseText = processSalesBotQuery(userText);
-        appendSalesBotMessage(responseText, "bot");
-    }, 600);
-}
-
-function appendSalesBotMessage(text, sender) {
-    const msgsContainer = document.getElementById("sales-bot-messages");
-    if (!msgsContainer) return;
-    
-    const div = document.createElement("div");
-    if (sender === "user") {
-        div.style.background = "var(--accent-gold)";
-        div.style.color = "black";
-        div.style.alignSelf = "flex-end";
-        div.style.borderRadius = "12px 12px 0 12px";
-    } else {
-        div.style.background = "rgba(255,255,255,0.03)";
-        div.style.color = "var(--text-primary)";
-        div.style.alignSelf = "flex-start";
-        div.style.borderRadius = "12px 12px 12px 0";
-    }
-    
-    div.style.padding = "0.8rem";
-    div.style.maxWidth = "85%";
-    div.style.fontSize = "0.9rem";
-    div.style.lineHeight = "1.4";
-    div.style.wordBreak = "break-word";
-    div.innerHTML = text;
-    
-    msgsContainer.appendChild(div);
-    msgsContainer.scrollTop = msgsContainer.scrollHeight;
-}
-
-function processSalesBotQuery(query) {
-    const q = query.toLowerCase();
-    
-    // Función auxiliar para abrir el panel del carrito
-    const openCart = () => {
-        const sidebar = document.getElementById("cart-sidebar");
-        const backdrop = document.getElementById("cart-backdrop");
-        if (sidebar && backdrop) {
-            sidebar.classList.add("open");
-            backdrop.classList.add("open");
-        }
-    };
-
-    // Función auxiliar para cerrar el panel del carrito
-    const closeCart = () => {
-        const sidebar = document.getElementById("cart-sidebar");
-        const backdrop = document.getElementById("cart-backdrop");
-        if (sidebar && backdrop) {
-            sidebar.classList.remove("open");
-            backdrop.classList.remove("open");
-        }
-    };
-    
-    // 1. Vaciar Carrito
-    if (q.includes("vaciar") || q.includes("limpiar carro") || q.includes("limpiar carrito") || q.includes("vaciar carro") || q.includes("vaciar carrito")) {
-        cart = [];
-        renderCart();
-        openCart();
-        return `¡Listo! He vaciado tu carrito de compras por ti. El carro ahora está vacío.`;
-    }
-
-    // 2. Quitar/Eliminar productos específicos
-    if (q.includes("quitar") || q.includes("eliminar") || q.includes("saca ") || q.includes("sacar") || q.includes("borrar")) {
-        let removed = false;
-        let itemName = "";
-        
-        if (q.includes("500") || q.includes("chico")) {
-            cart = cart.filter(item => item.id !== "1");
-            itemName = "Hongo Ostra Fresco 500g";
-            removed = true;
-        } else if (q.includes("1kg") || q.includes("1 kg") || q.includes("kilo") || q.includes("grande")) {
-            cart = cart.filter(item => item.id !== "2");
-            itemName = "Hongo Ostra Fresco 1kg";
-            removed = true;
-        } else if (q.includes("kit") || q.includes("autocultivo")) {
-            cart = cart.filter(item => item.id !== "4");
-            itemName = "Kit de Autocultivo Educativo";
-            removed = true;
-        } else if (q.includes("suscripcion") || q.includes("horeca") || q.includes("restaurante")) {
-            cart = cart.filter(item => item.id !== "3");
-            itemName = "Suscripción HORECA";
-            removed = true;
-        }
-        
-        if (removed) {
-            renderCart();
-            openCart();
-            return `He retirado **${itemName}** de tu carrito de compras. ¡Panel actualizado!`;
-        }
-    }
-
-    // 3. Ver/Mostrar/Abrir Carrito
-    if (q.includes("ver carrito") || q.includes("ver carro") || q.includes("que tengo") || q.includes("mi pedido") || q.includes("abrir carrito") || q.includes("mostrar carro")) {
-        openCart();
-        if (cart.length === 0) {
-            return `Tu carrito está vacío actualmente. ¿Quieres que te agregue una bandeja de 500g o 1kg?`;
-        }
-        const itemsList = cart.map(item => `• **${item.name}** (x${item.quantity}) - $${(item.price * item.quantity).toLocaleString("es-CL")} CLP`).join("<br>");
-        return `Aquí tienes el detalle de tu pedido:<br><br>${itemsList}<br><br><strong>Total:</strong> $${calculateTotal().toLocaleString("es-CL")} CLP.<br>¡Ya abrí el panel lateral para ti!`;
-    }
-
-    // 4. Cerrar Carrito
-    if (q.includes("cerrar carrito") || q.includes("ocultar carro") || q.includes("ocultar carrito") || q.includes("cerrar carro")) {
-        closeCart();
-        return `He cerrado el panel del carrito. ¿Hay algo más en lo que pueda ayudarte?`;
-    }
-
-    // 5. Proceder al pago / Checkout
-    if (q.includes("comprar") || q.includes("pagar") || q.includes("checkout") || q.includes("finalizar pedido") || q.includes("despachar")) {
-        if (cart.length === 0) {
-            return `No puedes finalizar la compra porque tu carrito está vacío. Pídeme agregar un producto primero, por ejemplo: *"Agrega 1kg"*`;
-        }
-        closeCart();
-        const checkoutModal = document.getElementById("checkout-modal");
-        if (checkoutModal) {
-            checkoutModal.classList.add("open");
-            return `¡Excelente elección! He cerrado el carrito y **abierto la pasarela de despacho y pago**. Por favor completa tus datos en el formulario central.`;
-        }
-    }
-
-    // Lógica para agregar al carro mediante comandos de texto
-    if (q.includes("agregar") || q.includes("quiero comprar") || q.includes("llevar") || q.includes("pido") || q.includes("pon ")) {
-        if (q.includes("500g") || q.includes("500 g") || q.includes("chico") || q.includes("pequeño") || q.includes("fresco 500")) {
-            addToCart("1", "Hongo Ostra Fresco 500g", 4500);
-            openCart();
-            return `¡Excelente! He agregado **Hongo Ostra Fresco 500g ($4.500 CLP)** a tu carrito. Abre el carro a la derecha para ver tu total o haz clic en "Pedir por WhatsApp" para automatizar tu compra.`;
-        }
-        if (q.includes("1kg") || q.includes("1 kg") || q.includes("kilo") || q.includes("grande") || q.includes("fresco 1")) {
-            addToCart("2", "Hongo Ostra Fresco 1kg", 8000);
-            openCart();
-            return `¡Hecho! Agregué **Hongo Ostra Fresco 1kg ($8.000 CLP)** a tu carrito. Puedes revisar el carro a la derecha.`;
-        }
-        if (q.includes("kit") || q.includes("autocultivo")) {
-            if (q.includes("familiar") || q.includes("xl") || q.includes("grande")) {
-                addToCart("5", "Kit de Autocultivo Familiar XL", 18000);
-                openCart();
-                return `¡Listo! Sumé el **Kit de Autocultivo Familiar XL ($18.000 CLP)** a tu carrito. ¡Es perfecto para cosechar setas en gran cantidad!`;
-            } else if (q.includes("exotico") || q.includes("rosa") || q.includes("djamor") || q.includes("amarillo")) {
-                addToCart("6", "Kit de Autocultivo Exótico", 15000);
-                openCart();
-                return `¡Hecho! Agregué el **Kit de Autocultivo Exótico ($15.000 CLP)** con setas rosadas tropicales a tu carrito.`;
-            } else {
-                addToCart("4", "Kit de Autocultivo Educativo", 12000);
-                openCart();
-                return `¡Listo! Sumé el **Kit de Autocultivo Educativo ($12.000 CLP)** a tu carrito. ¡Tus hijos aprenderán mucho viendo crecer sus setas!`;
-            }
-        }
-        if (q.includes("suscripcion") || q.includes("horeca") || q.includes("restaurante")) {
-            addToCart("3", "Suscripción HORECA", 25000);
-            openCart();
-            return `¡Agregado! He sumado la **Suscripción HORECA ($25.000 CLP/mes)** a tu carrito.`;
-        }
-    }
-    
-    // Respuestas informativas generales e integraciones del proyecto
-    if (q.includes("hola") || q.includes("buenos dias") || q.includes("buenas tardes")) {
-        return `¡Hola! Qué gusto saludarte. 😊 Soy el asistente inteligente de **Micelia**. ¿Quieres saber sobre los precios de catálogo, nuestras recetas gourmet, cómo funciona la telemetría IoT S60, la integración ML en Rust, o el ledger TruthSync? ¡Pregúntame lo que quieras!`;
-    }
-    
-    if (q.includes("precio") || q.includes("cuanto cuesta") || q.includes("valor") || q.includes("catalogo") || q.includes("productos") || q.includes("kit")) {
-        return `Nuestros productos y valores comerciales oficiales son:
-<br><br>
-• **Hongo Ostra Fresco 500g**: $4.500 CLP (Formato familiar de consumo diario)<br>
-• **Hongo Ostra Fresco 1kg**: $8.000 CLP (Ideal para cocineros y conservación)<br>
-• **Suscripción HORECA B2B**: $25.000 CLP/mes (Suministro garantizado de 3.5kg mensuales)<br>
-• **Kit de Autocultivo Educativo**: $12.000 CLP (Proyecto STEM de 2kg para escuelas)<br>
-• **Kit de Autocultivo Familiar XL**: $18.000 CLP (Bloque de producción de 4.5kg para hogar)<br>
-• **Kit de Autocultivo Exótico**: $15.000 CLP (Setas rosadas Pleurotus djamor gourmet)<br><br>
-¿Deseas que te agregue alguno al carro de compras?`;
-    }
-    
-    if (q.includes("despacho") || q.includes("envio") || q.includes("entrega") || q.includes("a domicilio")) {
-        return `Realizamos despachos directos todos los **miércoles y sábados** a toda la Provincia de Arauco (Curanilahue, Cañete, Lebu, Arauco). El despacho es gratuito para compras sobre $8.000 CLP.`;
-    }
-    
-    if (q.includes("whatsapp") || q.includes("celular") || q.includes("telefono")) {
-        return `¡Claro! Nuestra plataforma cuenta con una integración especial por WhatsApp. Al hacer clic en **"Pedir por WhatsApp (IA)"** en tu carrito de compras, o mediante nuestro enlace rápido, redactamos tu pedido de inmediato.`;
-    }
-
-    if (q.includes("adulto") || q.includes("mayor") || q.includes("abuelo") || q.includes("tercera edad") || q.includes("abuela")) {
-        return `Para evitar la fricción digital y asegurar la accesibilidad de nuestros adultos mayores, contamos con un flujo simplificado de un solo clic. El enlace de WhatsApp los redirige al número corporativo con el mensaje pre-redactado:
-<br><br>
-💬 <em>"Hola Micelia, quisiera pedir el Pack Adulto Mayor de setas de 500g"</em><br><br>
-De esta forma, pueden concretar su pedido sin formularios complejos.`;
-    }
-    
-    if (q.includes("receta") || q.includes("cocinar") || q.includes("plat") || q.includes("gourmet") || q.includes("comida") || q.includes("tacos") || q.includes("risotto") || q.includes("steak") || q.includes("grill") || q.includes("ceviche") || q.includes("calamar") || q.includes("scampi") || q.includes("teriyaki") || q.includes("crema")) {
-        return `¡Nuestras recetas gourmet de Hongo Ostra son espectaculares! En nuestra **Biblioteca** puedes consultar las guías detalladas con paso a paso y valores nutricionales:<br><br>
-• 🌮 **[Tacos Deshilachados](view_doc.html?file=docs/receta_tacos.md&title=Tacos%20de%20Hongo%20Ostra)** (Textura idéntica a carne desmechada)<br>
-• 🥩 **[Clusters al Grill con Ajo](view_doc.html?file=docs/receta_grill.md&title=Clusters%20al%20Grill)** (Firme, ideal para parrilla)<br>
-• 🍚 **[Risotto Cremoso de Trufa](view_doc.html?file=docs/receta_risotto.md&title=Risotto%20Cremoso%20de%20Setas)** (El sabor umami definitivo)<br>
-• 🥗 **[Ceviche del Mar del Sur](view_doc.html?file=docs/receta_ceviche.md&title=Ceviche%20del%20Mar%20del%20Sur)** (Fresco, curado con limón)<br>
-• 🦑 **[Calamares Crujientes Tempura](view_doc.html?file=docs/receta_calamares.md&title=%22Calamares%22%20Veganos)** (Aros crujientes sin mariscos)<br>
-• 🧄 **[Scampi de Setas al Vino](view_doc.html?file=docs/receta_scampi.md&title=Scampi%20de%20Setas%20Ostra)** (Emulsión de mantequilla y ajo)<br>
-• 🍱 **[Setas Teriyaki Wok](view_doc.html?file=docs/receta_teriyaki.md&title=Hongos%20Ostra%20Teriyaki)** (Glaseadas con soja y jengibre)<br>
-• 🥣 **[Crema de Ostra al Tomillo](view_doc.html?file=docs/receta_crema.md&title=Crema%20de%20Hongo%20Ostra)** (Alta digestibilidad para Adulto Mayor)<br><br>
-Pincha en cualquiera de los enlaces para ver los ingredientes y su preparación.`;
-    }
-    
-    if (q.includes("biblioteca") || q.includes("articulo") || q.includes("leer") || q.includes("documento") || q.includes("conocimiento") || q.includes("saber")) {
-        return `Nuestra **Biblioteca Científica** contiene guías de cultivo, artículos sobre tecnología y biología de setas:<br><br>
-• 🔬 **[Biología del Hongo Ostra](view_doc.html?file=docs/biologia_hongo_ostra.md&title=Biologia%20del%20Hongo%20Ostra)** (Ciclo de vida y Reino Fungi)<br>
-• 🧬 **[Superalimento e Inmunología](view_doc.html?file=docs/compendio_nutricional.md&title=Poder%20Nutricional%20del%20Hongo%20Ostra)** (Beta-glucanos y lovastatina)<br>
-• 📡 **[Telemetría IoT S60](view_doc.html?file=docs/telemetria_s60.md&title=Telemetria%20IoT%20S60)** (Monitoreo con microcontroladores)<br>
-• ⚡ **[Rust Cortex Daemon](view_doc.html?file=docs/cortex_daemon.md&title=Rust%20Cortex%20Daemon)** (Backend de telemetría concurrente)<br>
-• 🔗 **[TruthSync Criptografía](view_doc.html?file=docs/truthsync_ledger.md&title=TruthSync%20Ledger)** (Inmutabilidad criptográfica de despachos)<br>
-• ♻️ **[Economía Circular en Arauco](view_doc.html?file=docs/economia_circular.md&title=Economia%20Circular)** (Residuos orgánicos converted a alimento)<br>
-• 📦 **[Guía de Autocultivo Educativo](view_doc.html?file=docs/guia_autocultivo.md&title=Guia%20de%20Autocultivo)** (Tutorial del kit STEM)<br><br>
-¡Te sugiero visitarla en el menú superior para ver las fotos y el vapor animado en recetas!`;
-    }
-
-    if (q.includes("registrar") || q.includes("cuenta") || q.includes("sesion") || q.includes("perfil") || q.includes("login") || q.includes("usuario") || q.includes("ingresar") || q.includes("entrar") || q.includes("registro") || q.includes("beneficio")) {
-        return `¡Registrarte como cliente en **Micelia** te brinda grandes ventajas exclusivas! 🌟:<br><br>
-1. 📦 **Seguimiento Criptográfico en Tiempo Real**: Rastrea el estado exacto de tu despacho con validación de hash TruthSync.<br>
-2. 🚨 **Alertas IoT de Cultivo Personalizadas**: Si tienes un Kit de Autocultivo, puedes enlazar tus sensores y recibir alertas automáticas en tu teléfono si la humedad cae de 85% o el CO₂ supera los 900 ppm (óptimos fúngicos).<br>
-3. 📜 **Historial Completo**: Guarda tus compras anteriores y descarga boletas o certificados de trazabilidad orgánica.<br><br>
-Para registrarte o ingresar, haz clic en **"Iniciar Sesión"** en la barra superior del menú principal.`;
-    }
-
-    if (q.includes("pedido") || q.includes("seguimiento") || q.includes("despacho") || q.includes("enviar") || q.includes("estado") || q.includes("rastrear") || q.includes("compra") || q.includes("donde esta") || q.includes("transaccion")) {
-        return `Cada pedido en Micelia cuenta con trazabilidad inmutable mediante **TruthSync**. El flujo es el siguiente:<br><br>
-1. **Recibido**: Confirmado y registrado en PostgreSQL.<br>
-2. **Cosechando**: Seleccionamos y cosechamos las setas frescas del sustrato.<br>
-3. **En Reparto**: Nuestro despachador sale en ruta por la Provincia de Arauco (despachos miércoles y sábados).<br>
-4. **Entregado**: Pedido firmado y sellado criptográficamente.<br><br>
-Cada actualización de estado calcula un hash **SHA-256** único que asegura que la información es inmutable. Si inicias sesión con tu cuenta, verás un mapa interactivo con el estado de tu pedido en tiempo real y su firma digital de validación.`;
-    }
-    
-    if (q.includes("s60") || q.includes("yatra") || q.includes("sensor") || q.includes("humedad") || q.includes("temperatura") || q.includes("co2") || q.includes("optimo") || q.includes("ideal")) {
-        return `El sistema de telemetría IoT **Yatra S60** recopila lecturas de sensores (Temperatura, Humedad, CO₂) y las procesa en **base sexagesimal (s60)** en el firmware ESP32 y en el backend Cortex. 
-<br><br>
-Los rangos biológicos saludables ideales para el crecimiento del *Pleurotus ostreatus* son:<br>
-• 💧 **Humedad**: 85% - 95% (crítico para inducción de primordios)<br>
-• 🫧 **CO₂**: &lt; 900 ppm (evita que las setas crezcan fibrosas o elongadas)<br>
-• 🌡️ **Temperatura**: 18°C - 22°C (crecimiento celular equilibrado)<br><br>
-Puedes auditar las lecturas en tiempo real en nuestro dashboard de operador.`;
-    }
-
-    if (q.includes("truthsync") || q.includes("blockchain") || q.includes("hash") || q.includes("seguro") || q.includes("sha256") || q.includes("inmutable") || q.includes("ledger")) {
-        return `**TruthSync** es nuestro ledger de transacciones inmutable. Cada vez que se crea un pedido o se actualiza un despacho, el sistema calcula un hash criptográfico **SHA256** (enlazando el ID del pedido, los datos del cliente, el estado anterior y el nuevo, junto con el hash anterior). Las firmas se guardan de forma incorruptible en la tabla PostgreSQL \`truthsync_orders\`.`;
-    }
-
-    if (q.includes("rust") || q.includes("pyo3") || q.includes("cortex") || q.includes("inteligencia") || q.includes("ml") || q.includes("machine learning") || q.includes("pronostico") || q.includes("predecir")) {
-        return `Nuestra capa analítica Cortex cuenta con algoritmos de Machine Learning (mínimos cuadrados para regresión lineal de proyecciones de ventas) programados en **Rust** e integrados como módulo nativo ejecutable de Python usando **PyO3**. Para soporte óptimo de Python 3.14 bajo Linux RedHat/Fedora en producción, inyectamos la variable de entorno \`PYO3_USE_ABI3_FORWARD_COMPATIBILITY = "1"\`.`;
-    }
-
-    if (q.includes("sustrato") || q.includes("circular") || q.includes("arauco") || q.includes(" forestal") || q.includes("paja") || q.includes("cal")) {
-        return `Micelia valoriza los residuos forestales y agrícolas de la Provincia de Arauco (paja de trigo y aserrín) como sustrato de cultivo. Implementamos una **desinfección alcalina** ecológica usando hidróxido de calcio (cal apagada al 1% durante 16 horas) en lugar de pasteurización por vapor, logrando una **Eficiencia Biológica (BE) del 65% al 80%** y con una huella hídrica ultra baja (solo 70 litros de agua por kg de hongo fresco).`;
-    }
-    
-    return `Entiendo tu pregunta. Puedo guiarte con información sobre el catálogo de precios, sugerirte recetas y artículos técnicos, detallar los beneficios de registrarte como cliente, explicar el sistema de seguimiento de pedidos TruthSync, el Estándar Yatra S60 o la integración de Rust/PyO3 en Cortex ML.`;
-}
 
 // ==========================================================================
 // FONDO 3D DE RED DE MICELIO (THREE.JS)
@@ -1716,7 +1018,14 @@ function initMycelium3D() {
     const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
     camera.position.z = 8;
 
-    const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+    // Fondo decorativo: sin WebGL la tienda debe seguir funcionando
+    let renderer;
+    try {
+        renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+    } catch (err) {
+        console.warn("Fondo 3D no disponible:", err);
+        return;
+    }
     renderer.setSize(window.innerWidth, window.innerHeight);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     container.appendChild(renderer.domElement);
@@ -2020,13 +1329,6 @@ function initAccessibilityUI() {
             <span>Lector de Voz (TTS):</span>
             <button class="a11y-btn" id="tts-btn" onclick="toggleA11yTTS()">Activar Lector</button>
         </div>
-
-        <!-- Acceso Directo Adulto Mayor -->
-        <div class="a11y-option" style="border-top: 1px solid rgba(255, 255, 255, 0.08); padding-top: 0.75rem; margin-top: 0.25rem;">
-            <a href="https://wa.me/56912345678?text=Hola%20Micelia%2C%20quisiera%20pedir%20el%20Pack%20Adulto%20Mayor%20de%20setas%20de%20500g" target="_blank" rel="noopener noreferrer" style="display: flex; align-items: center; gap: 0.4rem; text-decoration: none; color: var(--accent-gold); width: 100%; justify-content: center; font-weight: bold; font-size: 0.82rem;">
-                <span class="material-symbols-outlined" style="font-size: 1.2rem;">elderly</span> Pedido Rápido Adulto Mayor
-            </a>
-        </div>
     `;
 
     document.body.appendChild(bubble);
@@ -2146,7 +1448,7 @@ function speakPageText() {
     const elements = document.querySelectorAll("h1, h2, h3, p");
     let textToSpeak = "Panel de lectura de Micelia. ";
     elements.forEach(el => {
-        if (el.closest("#a11y-panel") || el.closest("#sales-bot-chat") || el.closest(".navbar")) return;
+        if (el.closest("#a11y-panel") || el.closest(".navbar")) return;
         textToSpeak += el.innerText + ". ";
     });
 
@@ -2255,309 +1557,3 @@ function updateActiveButtons() {
         if (btn) btn.classList.add("active");
     }
 }
-
-// Integración de pasaporte de lote en el éxito del pago
-function setupHarvestPassportLink(signatureHash) {
-    const today = new Date();
-    const dateStr = today.getFullYear().toString().substring(2) + 
-                    (today.getMonth() + 1).toString().padStart(2, '0') + 
-                    today.getDate().toString().padStart(2, '0');
-    const loteId = `M${dateStr}-A`;
-    const passportLink = document.getElementById("lote-passport-link");
-    if (passportLink) {
-        passportLink.setAttribute("href", `view_lote.html?lote=${loteId}`);
-        passportLink.innerHTML = `<span class="material-symbols-outlined" style="font-size: 1.15rem;">qr_code_scanner</span> Ver Pasaporte del Lote ${loteId}`;
-    }
-}
-
-
-// ==========================================================================
-// WIDGET DE WHATSAPP GLOBAL
-// ==========================================================================
-(function() {
-    const chatHtml = `<!-- Widget del Bot de WhatsApp (Simulador Web) -->
-    <div id="wa-bot-widget" style="position: fixed; bottom: 2rem; right: 2rem; z-index: 10005; font-family: var(--font-sans);">
-        <!-- Burbuja Flotante -->
-        <button id="wa-bot-bubble" onclick="toggleWaBot(event)" style="width: 60px; height: 60px; border-radius: 50%; background: #25d366; border: none; color: white; display: flex; align-items: center; justify-content: center; box-shadow: 0 8px 24px rgba(0,0,0,0.3); cursor: pointer; transition: transform 0.3s; position: relative;">
-            <span class="material-symbols-outlined" style="font-size: 2rem;">chat</span>
-            <!-- Indicador de Notificación -->
-            <span style="position: absolute; top: -2px; right: -2px; width: 14px; height: 14px; background: #ff4757; border-radius: 50%; border: 2px solid #25d366;"></span>
-        </button>
-
-        <!-- Ventana de Chat (Oculta al inicio) -->
-        <div id="wa-bot-window" style="display: none; width: 360px; height: 500px; background: var(--bg-sidebar); border: 1px solid rgba(195, 181, 159, 0.25); border-radius: 20px; box-shadow: 0 12px 36px rgba(0,0,0,0.5); flex-direction: column; overflow: hidden; position: absolute; bottom: 75px; right: 0; backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);">
-            <!-- Cabecera de Chat -->
-            <div style="background: rgba(18, 28, 22, 0.85); padding: 1.2rem; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <div style="display: flex; align-items: center; gap: 0.75rem;">
-                    <div style="position: relative;">
-                        <span class="material-symbols-outlined" style="font-size: 2.2rem; color: var(--accent-gold); background: rgba(195, 181, 159, 0.08); padding: 0.25rem; border-radius: 50%;">account_circle</span>
-                        <span style="position: absolute; bottom: 2px; right: 2px; width: 10px; height: 10px; background: #25d366; border-radius: 50%; border: 2px solid var(--bg-sidebar);"></span>
-                    </div>
-                    <div>
-                        <h4 style="margin: 0; font-family: var(--font-display); font-size: 0.95rem; font-weight: 700; color: var(--text-primary);">Asistente Micelia</h4>
-                        <span style="font-size: 0.75rem; color: #25d366; font-weight: 600;">En línea (Simulación IA)</span>
-                    </div>
-                </div>
-                <button id="wa-bot-close" onclick="toggleWaBot(event)" style="background: none; border: none; color: var(--text-muted); cursor: pointer;">
-                    <span class="material-symbols-outlined" style="font-size: 1.25rem;">close</span>
-                </button>
-            </div>
-
-            <!-- Cuerpo del Chat (Mensajes) -->
-            <div id="wa-bot-messages" style="flex: 1; padding: 1.25rem; overflow-y: auto; display: flex; flex-direction: column; gap: 1rem; scrollbar-width: thin;">
-                <!-- Mensaje Inicial -->
-                <div style="align-self: flex-start; max-width: 80%; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.06); padding: 0.85rem 1.1rem; border-radius: 16px 16px 16px 4px; font-size: 0.88rem; line-height: 1.45; color: #c8d5c4;">
-                    Hola, soy el bot de Micelia. 🌱<br><br>Puedo ayudarte a hacer pedidos, gestionar tu suscripción B2B o responder preguntas biológicas sobre nuestros hongos y cultivo. ¿En qué te gustaría profundizar hoy?
-                </div>
-            </div>
-
-            <!-- Panel de Acciones Rápidas (Accesibilidad) -->
-            <div style="padding: 0.5rem 1rem; border-top: 1px solid rgba(255,255,255,0.02); background: rgba(0,0,0,0.1); display: flex; gap: 0.5rem; flex-wrap: wrap;">
-                <button class="wa-quick-btn" data-msg="¿Cómo se cultiva el hongo ostra?" style="background: rgba(195,181,159,0.08); border: 1px solid rgba(195,181,159,0.18); color: var(--accent-gold); font-size: 0.72rem; padding: 0.35rem 0.65rem; border-radius: 12px; cursor: pointer; transition: all 0.2s; outline: none;">📖 Guía de Cultivo</button>
-                <button class="wa-quick-btn" data-msg="Quiero encargar Hongo Fresco 500g" style="background: rgba(195,181,159,0.08); border: 1px solid rgba(195,181,159,0.18); color: var(--accent-gold); font-size: 0.72rem; padding: 0.35rem 0.65rem; border-radius: 12px; cursor: pointer; transition: all 0.2s; outline: none;">🛍️ Pedir setas 500g</button>
-                <button class="wa-quick-btn" id="wa-audio-sim-btn" style="background: rgba(78,130,97,0.12); border: 1px solid rgba(78,130,97,0.25); color: #4e8261; font-size: 0.72rem; padding: 0.35rem 0.65rem; border-radius: 12px; cursor: pointer; transition: all 0.2s; display: flex; align-items: center; gap: 0.25rem; outline: none;">
-                    <span class="material-symbols-outlined" style="font-size: 0.9rem;">mic</span>
-                    Simular Nota de Voz
-                </button>
-            </div>
-
-            <!-- Entrada de Mensaje -->
-            <form id="wa-bot-form" style="padding: 1rem; border-top: 1px solid rgba(255,255,255,0.05); display: flex; gap: 0.5rem; background: rgba(10, 15, 12, 0.45); align-items: center;">
-                <input type="text" id="wa-bot-input" required placeholder="Escribe tu mensaje..." style="flex: 1; background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.08); border-radius: 20px; padding: 0.6rem 1rem; font-size: 0.88rem; color: white; outline: none;">
-                <button type="button" id="wa-mic-real-btn" style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); width: 36px; height: 36px; border-radius: 50%; color: #bab8b0; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: all 0.2s; outline: none;" title="Grabar pregunta por voz (Speech-to-Text)">
-                    <span class="material-symbols-outlined" id="mic-icon-element" style="font-size: 1.15rem;">mic</span>
-                </button>
-                <button type="submit" style="background: var(--accent-gold); border: none; width: 36px; height: 36px; border-radius: 50%; color: black; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: background 0.2s;">
-                    <span class="material-symbols-outlined" style="font-size: 1.15rem;">send</span>
-                </button>
-            </form>
-        </div>
-    </div>`;
-    document.body.insertAdjacentHTML('beforeend', chatHtml);
-    
-    // Configurar la funcion global toggleWaBot en window
-    window.toggleWaBot = function(event) {
-        if (event) event.preventDefault();
-        const windowDiv = document.getElementById("wa-bot-window");
-        const bubble = document.getElementById("wa-bot-bubble");
-        if (windowDiv) {
-            const isHidden = windowDiv.style.display === "none" || windowDiv.style.display === "";
-            windowDiv.style.display = isHidden ? "flex" : "none";
-        }
-        if (bubble) {
-            const dot = bubble.querySelector("span:nth-child(2)");
-            if (dot) dot.style.display = "none";
-        }
-    };
-
-        function toggleWaBot(event) {
-            if (event) event.preventDefault();
-            const windowDiv = document.getElementById("wa-bot-window");
-            const bubble = document.getElementById("wa-bot-bubble");
-            if (windowDiv) {
-                const isHidden = windowDiv.style.display === "none" || windowDiv.style.display === "";
-                windowDiv.style.display = isHidden ? "flex" : "none";
-            }
-            if (bubble) {
-                const dot = bubble.querySelector("span:nth-child(2)");
-                if (dot) dot.style.display = "none";
-            }
-        }
-
-        document.addEventListener("DOMContentLoaded", () => {
-            const form = document.getElementById("wa-bot-form");
-            const input = document.getElementById("wa-bot-input");
-            const container = document.getElementById("wa-bot-messages");
-            const quickBtns = document.querySelectorAll(".wa-quick-btn");
-            const audioBtn = document.getElementById("wa-audio-sim-btn");
-            const micRealBtn = document.getElementById("wa-mic-real-btn");
-
-            // Lógica de Reconocimiento de Voz Real (Web Speech API)
-            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-            let recognition = null;
-            let isRecording = false;
-
-            if (SpeechRecognition) {
-                recognition = new SpeechRecognition();
-                recognition.lang = 'es-CL';
-                recognition.interimResults = false;
-                recognition.maxAlternatives = 1;
-
-                recognition.onstart = () => {
-                    isRecording = true;
-                    if (micRealBtn) {
-                        micRealBtn.style.background = "#ff4757";
-                        micRealBtn.style.borderColor = "#ff4757";
-                        micRealBtn.style.color = "white";
-                    }
-                    if (input) {
-                        input.placeholder = "Escuchando... habla ahora...";
-                    }
-                };
-
-                recognition.onresult = (event) => {
-                    const speechToText = event.results[0][0].transcript;
-                    if (input) {
-                        input.value = speechToText;
-                    }
-                    appendMessage(speechToText, true);
-                    if (input) {
-                        input.value = "";
-                        input.placeholder = "Escribe tu mensaje...";
-                    }
-                    simulateBotResponse(speechToText);
-                };
-
-                recognition.onerror = (event) => {
-                    console.error("Speech recognition error", event.error);
-                    if (input) {
-                        input.placeholder = "Error de voz: " + event.error;
-                        setTimeout(() => {
-                            input.placeholder = "Escribe tu mensaje...";
-                        }, 2000);
-                    }
-                };
-
-                recognition.onend = () => {
-                    isRecording = false;
-                    if (micRealBtn) {
-                        micRealBtn.style.background = "rgba(255,255,255,0.05)";
-                        micRealBtn.style.borderColor = "rgba(255,255,255,0.1)";
-                        micRealBtn.style.color = "#bab8b0";
-                    }
-                    if (input && input.placeholder.startsWith("Escuchando")) {
-                        input.placeholder = "Escribe tu mensaje...";
-                    }
-                };
-
-                if (micRealBtn) {
-                    micRealBtn.addEventListener("click", (e) => {
-                        e.preventDefault();
-                        if (isRecording) {
-                            recognition.stop();
-                        } else {
-                            try {
-                                recognition.start();
-                            } catch (err) {
-                                console.error(err);
-                            }
-                        }
-                    });
-                }
-            } else {
-                if (micRealBtn) {
-                    micRealBtn.title = "Reconocimiento de voz no soportado";
-                    micRealBtn.style.opacity = "0.3";
-                    micRealBtn.style.cursor = "not-allowed";
-                }
-            }
-
-            function appendMessage(text, isUser = false) {
-                const msgDiv = document.createElement("div");
-                msgDiv.style.alignSelf = isUser ? "flex-end" : "flex-start";
-                msgDiv.style.maxWidth = "80%";
-                msgDiv.style.padding = "0.85rem 1.1rem";
-                msgDiv.style.borderRadius = isUser ? "16px 16px 4px 16px" : "16px 16px 16px 4px";
-                msgDiv.style.fontSize = "0.88rem";
-                msgDiv.style.lineHeight = "1.45";
-                
-                if (isUser) {
-                    msgDiv.style.background = "var(--accent-green)";
-                    msgDiv.style.border = "1px solid rgba(78, 130, 97, 0.3)";
-                    msgDiv.style.color = "var(--text-primary)";
-                } else {
-                    msgDiv.style.background = "rgba(255,255,255,0.04)";
-                    msgDiv.style.border = "1px solid rgba(255,255,255,0.06)";
-                    msgDiv.style.color = "#c8d5c4";
-                }
-                
-                msgDiv.innerHTML = text;
-                container.appendChild(msgDiv);
-                container.scrollTop = container.scrollHeight;
-            }
-
-            function simulateBotResponse(userText) {
-                const typingDiv = document.createElement("div");
-                typingDiv.style.alignSelf = "flex-start";
-                typingDiv.style.color = "var(--text-muted)";
-                typingDiv.style.fontSize = "0.82rem";
-                typingDiv.style.fontStyle = "italic";
-                typingDiv.style.padding = "0.2rem 1.1rem";
-                typingDiv.textContent = "Asistente escribiendo...";
-                container.appendChild(typingDiv);
-                container.scrollTop = container.scrollHeight;
-
-                setTimeout(() => {
-                    typingDiv.remove();
-                    let reply = "";
-                    const text = userText.toLowerCase();
-
-                    if (text.includes("fresco") || text.includes("pedir") || text.includes("encargar") || text.includes("comprar")) {
-                        reply = "¡Por supuesto! Cosechamos hongos frescos cada mañana. Los formatos disponibles en Curanilahue son:<br><br>" +
-                                "• <strong>Hongo Fresco 500g</strong> ($4.500 CLP): Ideal para probar en tus platos semanales.<br>" +
-                                "• <strong>Hongo Fresco 1kg</strong> ($8.000 CLP): Para compartir en familia.<br><br>" +
-                                "¿Te gustaría que agregue uno de estos formatos a tu carrito de compras de inmediato?";
-                    } else if (text.includes("cultiv") || text.includes("kit") || text.includes("crece") || text.includes("aprender")) {
-                        reply = "El cultivo de setas es una experiencia hermosa. 🌱<br><br>" +
-                                "Nuestros **Kits de Autocultivo** ($12.000 CLP el educativo y $18.000 CLP el XL) vienen completamente colonizados por el micelio sobre paja de trigo. Solo necesitas realizar una incisión, pulverizar agua 2 veces al día y verás brotar los primeros primordios en 10-14 días.<br><br>" +
-                                "¿Deseas agregar un Kit Educativo a tu pedido?";
-                    } else if (text.includes("suscri") || text.includes("horeca") || text.includes("restaurante") || text.includes("b2b")) {
-                        reply = "Ofrecemos una **Suscripción Gastronómica B2B** ($25.000 CLP/mes) diseñada para restaurantes conscientes de la Provincia de Arauco.<br><br>" +
-                                "Incluye suministro constante de 3.5kg mensuales de setas premium seleccionadas, entregados semanalmente directos de la cosecha. ¿Te gustaría registrar tus datos de contacto para coordinar?";
-                    } else if (text.includes("micelio") || text.includes("bosque") || text.includes("residu") || text.includes("sostenib")) {
-                        reply = "En Micelia nos inspiramos en el rol ecológico de los hongos. El micelio actúa como la red conectora del suelo forestal. Cultivamos setas valorizando paja de trigo y borra de café local. Al finalizar las cosechas, el sustrato residual se reintegra a la tierra como recuperador de suelos, cerrando un ciclo de residuo cero. ♻️";
-                    } else if (text.includes("hola") || text.includes("buenas")) {
-                        reply = "¡Hola! Qué gusto saludarte. ¿Te interesa conocer nuestros formatos de setas frescas, adquirir un kit de autocultivo para el hogar, o tienes alguna pregunta científica sobre los hongos?";
-                    } else {
-                        reply = "Entiendo perfectamente. Investigamos y compartimos el conocimiento biológico micológico para promover una alimentación más consciente. Si deseas realizar un pedido, puedes decirme 'quiero un kit de cultivo' o 'quiero setas frescas', y te asistiré.";
-                    }
-
-                    appendMessage(reply, false);
-                }, 1200);
-            }
-
-            if (form && input) {
-                form.addEventListener("submit", (e) => {
-                    e.preventDefault();
-                    const val = input.value.trim();
-                    if (!val) return;
-                    appendMessage(val, true);
-                    input.value = "";
-                    simulateBotResponse(val);
-                });
-            }
-
-            if (quickBtns) {
-                quickBtns.forEach(btn => {
-                    btn.addEventListener("click", () => {
-                        const msg = btn.getAttribute("data-msg");
-                        if (msg) {
-                            appendMessage(msg, true);
-                            simulateBotResponse(msg);
-                        }
-                    });
-                });
-            }
-
-            if (audioBtn) {
-                audioBtn.addEventListener("click", () => {
-                    appendMessage("🎙️ <em>[Nota de voz simulada de 6 segundos]</em>", true);
-                    
-                    const transDiv = document.createElement("div");
-                    transDiv.style.alignSelf = "flex-end";
-                    transDiv.style.fontSize = "0.75rem";
-                    transDiv.style.color = "var(--accent-gold)";
-                    transDiv.style.marginTop = "-0.5rem";
-                    transDiv.style.fontStyle = "italic";
-                    transDiv.innerHTML = "Transcripción: \"Quiero pedir el Pack Adulto Mayor de setas de 500g por favor\"";
-                    container.appendChild(transDiv);
-                    container.scrollTop = container.scrollHeight;
-
-                    setTimeout(() => {
-                        simulateBotResponse("Quiero pedir el Pack Adulto Mayor de setas de 500g");
-                    }, 1000);
-                });
-            }
-        });
-
-})();

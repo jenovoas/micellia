@@ -80,31 +80,15 @@ const STATE_ORDER = [
     "SANITIZACION"
 ];
 
-// Estado Inicial
-let currentStateKey = "FRUCTIFICACION";
+// Estado de la cámara: null hasta que Cortex informe uno
+let currentStateKey = null;
 let currentTab = "obs"; // 'obs' o 'sec'
 
-// Base de Logs
-const logsObs = [
-    { time: "17:55:02", type: "success", text: "TruthSync: Generación de firma criptográfica para Batch-091." },
-    { time: "17:55:10", type: "info", text: "Transición: Entrada automática al estado de INCUBACIÓN." },
-    { time: "17:56:45", type: "info", text: "Sensores: CO₂ acumulado superó las 2,200 ppm (Valor S60: 2200° 0' 0\" 0''')." },
-    { time: "17:58:12", type: "info", text: "Transición: Choque lumínico iniciado (Fase de INDUCCIÓN)." },
-    { time: "17:59:00", type: "success", text: "Transición: Entrada en estado de FRUCTIFICACIÓN." }
-];
-
-const logsSec = [
-    { time: "17:54:30", type: "info", text: "eBPF XDP: Filtro de interfaz cargado en eth0." },
-    { time: "17:55:00", type: "success", text: "eBPF LSM: Regla cargada para bloquear llamadas execve en /etc/micelia." },
-    { time: "17:58:32", type: "warning", text: "mTLS: Intento de conexión descartado desde IP no aprobada (192.168.1.144)." },
-    { time: "17:59:15", type: "info", text: "TruthSync: Hash verificado para la firma del daemon Cortex. Integridad 100%." }
-];
+// Bitácora: solo eventos ocurridos en esta sesión
+const logsObs = [];
+const logsSec = [];
 
 // Referencias del DOM
-const rangeTemp = document.getElementById("range-temp");
-const rangeHum = document.getElementById("range-hum");
-const rangeCo2 = document.getElementById("range-co2");
-
 const tempFloat = document.getElementById("temp-float");
 const tempS60 = document.getElementById("temp-s60");
 const humFloat = document.getElementById("hum-float");
@@ -134,63 +118,33 @@ function setGaugeValue(circleId, percent) {
     circle.style.strokeDashoffset = offset;
 }
 
-// Funciones de Actualización de Sensores
-function updateTemperature(val) {
-    tempFloat.textContent = `${parseFloat(val).toFixed(2)} °C`;
-    const s = S60.fromFloat(val);
-    tempS60.textContent = s.toString();
-    // Escala del simulador: 10°C a 30°C
-    const percent = (parseFloat(val) - 10) / (30 - 10);
-    setGaugeValue("temp-gauge-circle", percent);
+// Funciones de Actualización de Sensores (raw S60; null = sin lectura)
+function updateSensor(raw, floatEl, s60El, circleId, min, max, format) {
+    const hasData = typeof raw === "number";
+    const value = hasData ? raw / S60.SCALE : 0;
+    floatEl.textContent = hasData ? format(value) : "Sin datos";
+    s60El.textContent = hasData ? new S60(raw).toString() : "Sin datos";
+    setGaugeValue(circleId, hasData ? (value - min) / (max - min) : 0);
 }
 
-// Actualizar Humedad
-function updateHumidity(val) {
-    humFloat.textContent = `${parseFloat(val).toFixed(2)} %`;
-    const s = S60.fromFloat(val);
-    humS60.textContent = s.toString();
-    // Escala del simulador: 50% a 100%
-    const percent = (parseFloat(val) - 50) / (100 - 50);
-    setGaugeValue("hum-gauge-circle", percent);
+function updateSensors(data) {
+    updateSensor(data.temp_raw, tempFloat, tempS60, "temp-gauge-circle", 10, 30, v => `${v.toFixed(2)} °C`);
+    updateSensor(data.hum_raw, humFloat, humS60, "hum-gauge-circle", 50, 100, v => `${v.toFixed(2)} %`);
+    updateSensor(data.co2_raw, co2Float, co2S60, "co2-gauge-circle", 300, 3000, v => `${Math.round(v)} ppm`);
 }
-
-// Actualizar CO2
-function updateCO2(val) {
-    co2Float.textContent = `${parseInt(val)} ppm`;
-    const s = S60.fromFloat(val);
-    co2S60.textContent = s.toString();
-    // Escala del simulador: 300 ppm a 3000 ppm
-    const percent = (parseFloat(val) - 300) / (3000 - 300);
-    setGaugeValue("co2-gauge-circle", percent);
-}
-
-// Inicialización de Controles
-rangeTemp.addEventListener("input", (e) => {
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-        updateTemperature(e.target.value);
-    }
-});
-
-rangeHum.addEventListener("input", (e) => {
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-        updateHumidity(e.target.value);
-    }
-});
-
-rangeCo2.addEventListener("input", (e) => {
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-        updateCO2(e.target.value);
-    }
-});
 
 // Renderizar Historial de Logs
 function renderLogs() {
     logViewport.innerHTML = "";
     const list = currentTab === "obs" ? logsObs : logsSec;
+    if (list.length === 0) {
+        logViewport.innerHTML = `<div class="log-line info"><span class="log-text">Sin registros.</span></div>`;
+        return;
+    }
     list.forEach(item => {
         const div = document.createElement("div");
         div.className = `log-line ${item.type}`;
-        div.innerHTML = `<span class="log-time">[${item.time}]</span> <span class="log-text">${item.text}</span>`;
+        div.innerHTML = `<span class="log-time">[${escapeHtml(item.time)}]</span> <span class="log-text">${escapeHtml(item.text)}</span>`;
         logViewport.appendChild(div);
     });
     // Auto-scroll al fondo
@@ -212,7 +166,7 @@ function addLog(tab, type, text) {
 
 // Control del Estado Lógico
 function updateStateUI() {
-    const state = STATES[currentStateKey];
+    const state = STATES[currentStateKey] || { name: "Sin datos", desc: "Sin datos de la cámara todavía.", class: "" };
     stateBadge.textContent = state.name;
     stateDesc.textContent = state.desc;
     
@@ -239,45 +193,21 @@ function updateStateUI() {
     } else {
         const nextIdx = (STATE_ORDER.indexOf(currentStateKey) + 1) % STATE_ORDER.length;
         const nextStateName = STATES[STATE_ORDER[nextIdx]].name;
-        btnNextState.textContent = `Avanzar a ${nextStateName}`;
+        btnNextState.textContent = currentStateKey ? `Avanzar a ${nextStateName}` : "Iniciar en Preparación";
         btnNextState.className = "btn btn-primary";
     }
 }
 
-btnNextState.addEventListener("click", () => {
+function sendChamberAction(action) {
     if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ action: "next_state" }));
+        socket.send(JSON.stringify({ action }));
     } else {
-        // Fallback local offline
-        if (currentStateKey === "CONTAMINACION_ALERTA") {
-            currentStateKey = "PREPARACION";
-            addLog("obs", "success", "Manual: Sanitización estructural completada y certificada. Reiniciando Cámara.");
-        } else {
-            const currentIdx = STATE_ORDER.indexOf(currentStateKey);
-            const nextIdx = (currentIdx + 1) % STATE_ORDER.length;
-            const oldState = STATES[currentStateKey].name;
-            currentStateKey = STATE_ORDER[nextIdx];
-            const newState = STATES[currentStateKey].name;
-            
-            addLog("obs", "info", `Transición: Cámara cambió de ${oldState} a ${newState}.`);
-        }
-        updateStateUI();
+        addLog("obs", "warning", "Sin conexión con Cortex: no se aplicó ningún cambio.");
     }
-});
+}
 
-btnTriggerAlert.addEventListener("click", () => {
-    if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ action: "trigger_alert" }));
-    } else {
-        // Fallback local offline
-        if (currentStateKey !== "CONTAMINACION_ALERTA") {
-            currentStateKey = "CONTAMINACION_ALERTA";
-            addLog("sec", "error", "Alerta MIP: Activado aislamiento físico. Compuertas HEPA bloqueadas.");
-            addLog("obs", "error", "Incidencia: Se ha reportado una alerta de contaminación estructural manual.");
-            updateStateUI();
-        }
-    }
-});
+btnNextState.addEventListener("click", () => sendChamberAction("next_state"));
+btnTriggerAlert.addEventListener("click", () => sendChamberAction("trigger_alert"));
 
 // Control de Tabs de Logs
 tabObs.addEventListener("click", () => {
@@ -459,22 +389,11 @@ function connectWebSocket() {
             
             // Actualizar sensores
             if (data.cell_id) {
-                const tempFloatVal = data.temp_raw / 216000;
-                const humFloatVal = data.hum_raw / 216000;
-                const co2FloatVal = data.co2_raw / 216000;
-                
-                updateTemperature(tempFloatVal);
-                updateHumidity(humFloatVal);
-                updateCO2(co2FloatVal);
-
-                // Sincronizar selectores en pantalla para mostrar la realidad física
-                rangeTemp.value = tempFloatVal;
-                rangeHum.value = humFloatVal;
-                rangeCo2.value = co2FloatVal;
+                updateSensors(data);
                 
                 // Actualizar estado de la cámara
                 if (currentStateKey !== data.current_state) {
-                    addLog("obs", "info", `Transición de estado: ${currentStateKey} -> ${data.current_state}`);
+                    addLog("obs", "info", `Estado de cámara: ${data.current_state}`);
                     currentStateKey = data.current_state;
                     updateStateUI();
                 }
@@ -505,9 +424,7 @@ function connectWebSocket() {
 }
 
 // Inicialización de la pantalla al cargar
-updateTemperature(rangeTemp.value);
-updateHumidity(rangeHum.value);
-updateCO2(rangeCo2.value);
+updateSensors({});
 
 // ==========================================================================
 // SPA NAVIGATION & ORDER GESTION (ADMIN)
@@ -555,7 +472,6 @@ function switchView(target) {
     } else if (target === "ml-forecast") {
         viewMlForecast.style.display = "block";
         btnMlForecast.classList.add("active");
-        renderMlForecastChart();
     } else if (target === "dossier") {
         if (viewDossier) {
             viewDossier.style.display = "block";
@@ -602,6 +518,10 @@ window.loadAndRenderUsers = function() {
     `;
 };
 
+function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
 async function loadAdminOrders() {
     const tableBody = document.getElementById("admin-orders-table-body");
     try {
@@ -626,10 +546,11 @@ async function loadAdminOrders() {
 
         let html = "";
         orders.forEach(order => {
-            const status = order.status || "Procesando";
+            const status = order.status || "Pendiente de pago";
             
             const selectHtml = `
                 <select onchange="changeOrderStatus(${order.id}, this.value)" style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 0.35rem 0.5rem; color: #fff; font-family: var(--font-sans); cursor: pointer;">
+                    <option value="Pendiente de pago" ${status === "Pendiente de pago" ? "selected" : ""}>Pendiente de pago</option>
                     <option value="Procesando" ${status === "Procesando" ? "selected" : ""}>Procesando</option>
                     <option value="Cosechando" ${status === "Cosechando" ? "selected" : ""}>Cosechando</option>
                     <option value="En Reparto" ${status === "En Reparto" ? "selected" : ""}>En Reparto</option>
@@ -642,10 +563,10 @@ async function loadAdminOrders() {
                     <td style="padding: 1.25rem 1rem;">#${order.id}</td>
                     <td style="padding: 1.25rem 1rem; font-size: 0.8rem; color: var(--text-muted);">${new Date(order.timestamp).toLocaleDateString('es-CL')}</td>
                     <td style="padding: 1.25rem 1rem;">
-                        <strong>${order.customer_name}</strong><br>
-                        <small style="color: var(--text-muted);">${order.customer_email}</small>
+                        <strong>${escapeHtml(order.customer_name)}</strong><br>
+                        <small style="color: var(--text-muted);">${escapeHtml(order.customer_email)}</small>
                     </td>
-                    <td style="padding: 1.25rem 1rem; font-size: 0.85rem; color: var(--text-muted);">${order.items}</td>
+                    <td style="padding: 1.25rem 1rem; font-size: 0.85rem; color: var(--text-muted);">${escapeHtml(order.items)}</td>
                     <td style="padding: 1.25rem 1rem; color: var(--accent-gold); font-weight: 600;">$${order.total_amount.toLocaleString("es-CL")}</td>
                     <td style="padding: 1.25rem 1rem;">${selectHtml}</td>
                     <td style="padding: 1.25rem 1rem; font-family: monospace; font-size: 0.75rem; color: var(--text-muted); word-break: break-all;">${order.signature}</td>
@@ -688,59 +609,6 @@ async function changeOrderStatus(orderId, newStatus) {
     }
 }
 
-function renderMlForecastChart() {
-    const viewport = document.getElementById("ml-chart-viewport");
-    
-    const historical = [
-        { month: "Abril", amount: 450000 },
-        { month: "Mayo", amount: 620000 },
-        { month: "Junio", amount: 780000 }
-    ];
-
-    const x = [1, 2, 3];
-    const y = historical.map(h => h.amount);
-    const n = x.length;
-    const sum_x = x.reduce((a, b) => a + b, 0);
-    const sum_y = y.reduce((a, b) => a + b, 0);
-    const sum_xy = x.reduce((sum, val, idx) => sum + val * y[idx], 0);
-    const sum_xx = x.reduce((sum, val) => sum + val * val, 0);
-    
-    const slope = (n * sum_xy - sum_x * sum_y) / (n * sum_xx - sum_x * sum_x);
-    const intercept = (sum_y - slope * sum_x) / n;
-
-    const predicted = [
-        { month: "Julio (ML)", amount: Math.round(slope * 4 + intercept) },
-        { month: "Agosto (ML)", amount: Math.round(slope * 5 + intercept) },
-        { month: "Septiembre (ML)", amount: Math.round(slope * 6 + intercept) }
-    ];
-
-    const maxVal = Math.max(...historical.map(h => h.amount), ...predicted.map(p => p.amount)) * 1.15;
-    let html = "";
-    
-    historical.forEach(h => {
-        const heightPercent = (h.amount / maxVal) * 85;
-        html += `
-            <div class="chart-bar-container" style="flex: 1; display: flex; flex-direction: column; align-items: center; gap: 0.5rem; height: 100%; justify-content: flex-end;">
-                <span style="font-size: 0.75rem; font-weight: 600; color: var(--accent-green-light);">$${(h.amount / 1000)}k</span>
-                <div class="chart-bar" style="width: 40px; height: ${heightPercent}%; background: linear-gradient(0deg, var(--accent-green), var(--accent-green-light)); border-radius: 8px 8px 0 0; box-shadow: 0 4px 15px rgba(90, 164, 105, 0.25);"></div>
-                <span style="font-size: 0.75rem; color: var(--text-muted);">${h.month}</span>
-            </div>
-        `;
-    });
-
-    predicted.forEach(p => {
-        const heightPercent = (p.amount / maxVal) * 85;
-        html += `
-            <div class="chart-bar-container" style="flex: 1; display: flex; flex-direction: column; align-items: center; gap: 0.5rem; height: 100%; justify-content: flex-end;">
-                <span style="font-size: 0.75rem; font-weight: 600; color: var(--accent-gold); font-family: var(--font-display);">$${(p.amount / 1000)}k</span>
-                <div class="chart-bar" style="width: 40px; height: ${heightPercent}%; background: linear-gradient(0deg, rgba(195, 181, 159, 0.2), var(--accent-gold)); border-radius: 8px 8px 0 0; box-shadow: 0 4px 15px rgba(195, 181, 159, 0.2); border: 1px dashed var(--accent-gold);"></div>
-                <span style="font-size: 0.75rem; color: var(--accent-gold); font-weight: 500;">${p.month}</span>
-            </div>
-        `;
-    });
-
-    viewport.innerHTML = html;
-}
 updateStateUI();
 renderLogs();
 
@@ -794,23 +662,15 @@ const EMPLOYEES = [
     { email: "jaime.novoa@micelia.cl", name: "Jaime Novoa" }
 ];
 
+const TASKS_STORAGE_KEY = "micelia_tasks_v2";
+localStorage.removeItem("micelia_tasks");
+
 function getTasks() {
-    const raw = localStorage.getItem("micelia_tasks");
-    if (!raw) {
-        const defaults = [
-            { id: 1, desc: "Revisar filtros HEPA y sensores SHT31", assignee: "cristian.novoa@micelia.cl", priority: "Alta", status: "Pendiente" },
-            { id: 2, desc: "Pasteurizar sustrato para nuevo lote", assignee: "jaime.novoa@micelia.cl", priority: "Alta", status: "Iniciada" },
-            { id: 3, desc: "Registrar peso de cosecha en Ledger TruthSync", assignee: "maria.angelica@micelia.cl", priority: "Media", status: "Pendiente" },
-            { id: 4, desc: "Ajustar compuertas de CO2 según Yatra S60", assignee: "cristian.novoa@micelia.cl", priority: "Baja", status: "Completada" }
-        ];
-        localStorage.setItem("micelia_tasks", JSON.stringify(defaults));
-        return defaults;
-    }
-    return JSON.parse(raw);
+    return JSON.parse(localStorage.getItem(TASKS_STORAGE_KEY) || "[]");
 }
 
 function saveTasks(tasks) {
-    localStorage.setItem("micelia_tasks", JSON.stringify(tasks));
+    localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(tasks));
 }
 
 function loadAndRenderTasks() {
@@ -905,7 +765,7 @@ function loadAndRenderTasks() {
         html += `
             <tr style="border-bottom: 1px solid rgba(255, 255, 255, 0.05); vertical-align: middle;">
                 <td style="padding: 0.75rem;">#${t.id}</td>
-                <td style="padding: 0.75rem; font-weight: 500; color: #fff;">${t.desc}</td>
+                <td style="padding: 0.75rem; font-weight: 500; color: #fff;">${escapeHtml(t.desc)}</td>
                 <td style="padding: 0.75rem;"><code>${employeeName}</code></td>
                 <td style="padding: 0.75rem;"><span style="color: ${t.priority === 'Alta' ? 'var(--accent-red)' : t.priority === 'Media' ? 'var(--accent-gold)' : 'var(--text-muted)'}">${t.priority}</span></td>
                 <td style="padding: 0.75rem;">${selectStatus}</td>

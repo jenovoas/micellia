@@ -41,6 +41,21 @@ pub struct AuthContext {
     pub is_machine: bool,
 }
 
+impl AuthContext {
+    /// Administración del portal o integración máquina-a-máquina. Cualquier otro
+    /// JWT (rol `client`) queda limitado a sus propios pedidos.
+    pub fn manages_orders(&self) -> bool {
+        self.is_machine || self.role == "admin"
+    }
+
+    pub fn can_see_order_of(&self, customer_email: &str) -> bool {
+        self.manages_orders()
+            || self.email.as_deref().is_some_and(|mine| {
+                !mine.trim().is_empty() && mine.trim().eq_ignore_ascii_case(customer_email.trim())
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthError {
     pub status: StatusCode,
@@ -60,6 +75,14 @@ impl AuthError {
     pub fn forbidden(code: &'static str, message: &'static str) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
+            code,
+            message,
+        }
+    }
+
+    pub fn unavailable(code: &'static str, message: &'static str) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
             code,
             message,
         }

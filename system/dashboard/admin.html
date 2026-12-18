@@ -58,18 +58,6 @@
                     <span class="icon material-symbols-outlined">neurology</span>
                     Predicciones (ML)
                 </a>
-                <a href="#" class="nav-item" id="btn-chambers">
-                    <span class="icon material-symbols-outlined">science</span>
-                    Cámaras (Células)
-                </a>
-                <a href="#" class="nav-item" id="btn-yatra">
-                    <span class="icon material-symbols-outlined">calculate</span>
-                    Convertidor Yatra S60
-                </a>
-                <a href="#" class="nav-item" id="btn-security">
-                    <span class="icon material-symbols-outlined">shield</span>
-                    Cortex (eBPF / LSM)
-                </a>
                 <a href="#" class="nav-item" id="btn-users">
                     <span class="icon material-symbols-outlined">group</span>
                     Gestión de Usuarios
@@ -100,7 +88,7 @@
             <!-- Encabezado -->
             <header class="content-header">
                 <div>
-                    <h1>Célula de Fructificación 001</h1>
+                    <h1>Cámara de cultivo</h1>
                     <p class="subtitle">Monitoreo en tiempo real bajo Protocolo Yatra S60</p>
                 </div>
                 <div class="header-actions">
@@ -114,10 +102,10 @@
                 <div class="glass-card state-card">
                     <h3>Estado de Cámara</h3>
                     <div class="state-badge-container">
-                        <span class="state-badge" id="current-state-badge">FRUCTIFICACIÓN</span>
+                        <span class="state-badge" id="current-state-badge">Sin datos</span>
                     </div>
                     <p class="state-description" id="state-desc">
-                        Condiciones óptimas para inducción y crecimiento de cuerpos fructíferos. Humedad alta y ventilación activa.
+                        Sin datos de la cámara todavía.
                     </p>
                     
                     <div class="state-timeline">
@@ -130,7 +118,7 @@
                     </div>
 
                     <div class="action-buttons-group">
-                        <button class="btn btn-primary" id="btn-next-state">Avanzar a Cosecha</button>
+                        <button class="btn btn-primary" id="btn-next-state">Iniciar en Preparación</button>
                         <button class="btn btn-danger" id="btn-trigger-alert">Declarar Contaminación (MIP)</button>
                     </div>
                 </div>
@@ -148,12 +136,12 @@
                                     <circle class="gauge-value" cx="50" cy="50" r="42" id="temp-gauge-circle"></circle>
                                 </svg>
                                 <div class="gauge-center-text">
-                                    <span class="sensor-value-float" id="temp-float">19.50 °C</span>
+                                    <span class="sensor-value-float" id="temp-float">Sin datos</span>
                                     <span class="sensor-label">Temp</span>
                                 </div>
                             </div>
                             <div class="sensor-s60-box">
-                                <span class="s60-value" id="temp-s60">19° 30' 0" 0'''</span>
+                                <span class="s60-value" id="temp-s60">Sin datos</span>
                                 <small class="s60-sub">Precisión Yatra</small>
                             </div>
                         </div>
@@ -166,12 +154,12 @@
                                     <circle class="gauge-value" cx="50" cy="50" r="42" id="hum-gauge-circle"></circle>
                                 </svg>
                                 <div class="gauge-center-text">
-                                    <span class="sensor-value-float" id="hum-float">92.15 %</span>
+                                    <span class="sensor-value-float" id="hum-float">Sin datos</span>
                                     <span class="sensor-label">Humedad</span>
                                 </div>
                             </div>
                             <div class="sensor-s60-box">
-                                <span class="s60-value" id="hum-s60">92° 9' 0" 0'''</span>
+                                <span class="s60-value" id="hum-s60">Sin datos</span>
                                 <small class="s60-sub">Filtros HEPA</small>
                             </div>
                         </div>
@@ -184,36 +172,15 @@
                                     <circle class="gauge-value" cx="50" cy="50" r="42" id="co2-gauge-circle"></circle>
                                 </svg>
                                 <div class="gauge-center-text">
-                                    <span class="sensor-value-float" id="co2-float">780 ppm</span>
+                                    <span class="sensor-value-float" id="co2-float">Sin datos</span>
                                     <span class="sensor-label">CO₂</span>
                                 </div>
                             </div>
                             <div class="sensor-s60-box">
-                                <span class="s60-value" id="co2-s60">780° 0' 0" 0'''</span>
+                                <span class="s60-value" id="co2-s60">Sin datos</span>
                                 <small class="s60-sub">Gases HEPA</small>
                             </div>
                         </div>
-                    </div>
-                </div>
-
-                <!-- Simulador de Controles Analógicos -->
-                <div class="glass-card simulator-card">
-                    <h3>Simulador de Ajustes Analógicos</h3>
-                    <p class="card-hint">Mueve los controles para ver la conversión sexagesimal instantánea en la capa Cortex.</p>
-                    
-                    <div class="control-group">
-                        <label for="range-temp">Temperatura objetivo (°C)</label>
-                        <input type="range" id="range-temp" min="10" max="30" step="0.05" value="19.5">
-                    </div>
-
-                    <div class="control-group">
-                        <label for="range-hum">Humedad objetivo (%)</label>
-                        <input type="range" id="range-hum" min="50" max="100" step="0.05" value="92.15">
-                    </div>
-
-                    <div class="control-group">
-                        <label for="range-co2">CO₂ (ppm)</label>
-                        <input type="range" id="range-co2" min="300" max="3000" step="10" value="780">
                     </div>
                 </div>
 
@@ -259,71 +226,8 @@
 
             <!-- Vista Predicciones ML -->
             <div class="glass-card" id="view-ml-forecast" style="display: none; padding: 2.5rem; margin-top: 2rem; border-radius: 20px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
-                    <div>
-                        <h3 style="font-family: var(--font-display); font-size: 1.4rem; margin-bottom: 0.5rem;">Predicciones de Ventas (Machine Learning)</h3>
-                        <p style="color: var(--text-muted); font-size: 0.9rem;">Proyecciones de ventas de setas ostra calculadas mediante regresión lineal en la capa Cortex.</p>
-                    </div>
-                    <div class="ml-badge" style="display: inline-flex; align-items: center; gap: 0.5rem; background: var(--accent-gold-glow); color: var(--accent-gold); padding: 0.4rem 1rem; border-radius: 20px; font-size: 0.75rem; font-weight: 700; text-transform: uppercase;">
-                        <span class="material-symbols-outlined" style="font-size: 1.1rem;">neurology</span>
-                        <span>Cortex ML Forecast</span>
-                    </div>
-                </div>
-                
-                <!-- Visualización de Gráfico SVG de ML -->
-                <div class="ml-chart-container" style="background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.05); border-radius: 16px; padding: 2.5rem; display: flex; flex-direction: column; gap: 1.5rem;">
-                    <div class="ml-chart-header" style="display: flex; justify-content: space-between; font-size: 0.85rem; color: var(--text-muted);">
-                        <span>Tendencia de Ventas (Histórico Real vs Proyección ML 3 Meses)</span>
-                        <span>Algoritmo: Regresión Lineal por Mínimos Cuadrados</span>
-                    </div>
-                    <div id="ml-chart-viewport" style="width: 100%; height: 320px; display: flex; align-items: flex-end; justify-content: space-between; position: relative; padding-top: 2rem; border-bottom: 2px solid rgba(255,255,255,0.1); border-left: 2px solid rgba(255,255,255,0.1); padding-bottom: 0px;">
-                        <!-- Barras cargadas de forma dinámica en JS -->
-                    </div>
-                    <div style="display: flex; justify-content: center; gap: 2rem; font-size: 0.85rem; margin-top: 1rem;">
-                        <span style="display: flex; align-items: center; gap: 0.5rem;"><span style="width: 12px; height: 12px; background: var(--accent-green-light); border-radius: 2px;"></span>Histórico Real</span>
-                        <span style="display: flex; align-items: center; gap: 0.5rem;"><span style="width: 12px; height: 12px; background: var(--accent-gold); border-radius: 2px;"></span>Predicción ML</span>
-                    </div>
-                </div>
-
-                <!-- Planificador de Siembra Basado en Demanda -->
-                <div class="siembra-planificador" style="margin-top: 3rem; background: rgba(195, 181, 159, 0.03); border: 1px solid rgba(195, 181, 159, 0.15); border-radius: 16px; padding: 2rem;">
-                    <div style="display: flex; align-items: center; gap: 0.75rem; margin-bottom: 1rem;">
-                        <span class="material-symbols-outlined" style="color: var(--accent-gold); font-size: 1.8rem;">agriculture</span>
-                        <h4 style="font-family: var(--font-display); font-size: 1.15rem; font-weight: 700; margin: 0; color: #fff;">Planificador de Siembra Inteligente (Cortex ML)</h4>
-                    </div>
-                    <p style="color: var(--text-muted); font-size: 0.88rem; line-height: 1.5; margin-bottom: 1.5rem;">
-                        Considerando el ciclo de incubación biológico de 18 días del hongo ostra, el motor Cortex ML calcula el stock óptimo que debe sembrarse esta semana para cubrir los despachos futuros estimados (desperdicio cero de economía circular):
-                    </p>
-                    
-                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1.5rem;">
-                        <!-- Métrica 1 -->
-                        <div style="background: rgba(0,0,0,0.2); border: 1px solid rgba(255,255,255,0.03); padding: 1.25rem; border-radius: 12px;">
-                            <div style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 0.25rem;">Demanda Estimada (3 Semanas)</div>
-                            <div style="font-family: var(--font-display); font-size: 1.6rem; font-weight: 700; color: var(--accent-gold);" id="demand-forecast-kg">245.8 kg</div>
-                            <span style="font-size: 0.72rem; color: #4e8261;">Setas frescas proyectadas</span>
-                        </div>
-                        
-                        <!-- Métrica 2 -->
-                        <div style="background: rgba(0,0,0,0.2); border: 1px solid rgba(255,255,255,0.03); padding: 1.25rem; border-radius: 12px;">
-                            <div style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 0.25rem;">Sustrato a Inocular Esta Semana</div>
-                            <div style="font-family: var(--font-display); font-size: 1.6rem; font-weight: 700; color: #4e8261;" id="inoculation-bags-needed">123 Bloques</div>
-                            <span style="font-size: 0.72rem; color: var(--text-muted);">Equivale a 246 kg de sustrato</span>
-                        </div>
-
-                        <!-- Métrica 3 -->
-                        <div style="background: rgba(0,0,0,0.2); border: 1px solid rgba(255,255,255,0.03); padding: 1.25rem; border-radius: 12px;">
-                            <div style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 0.25rem;">Rendimiento Esperado (Eficiencia)</div>
-                            <div style="font-family: var(--font-display); font-size: 1.6rem; font-weight: 700; color: var(--text-primary);">100%</div>
-                            <span style="font-size: 0.72rem; color: #4e8261;">Eficiencia Biológica Ideal</span>
-                        </div>
-                    </div>
-
-                    <!-- Recomendación de Insumos -->
-                    <div style="margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid rgba(255,255,255,0.04); display: flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; color: #c8d5c4;">
-                        <span class="material-symbols-outlined" style="color: var(--accent-gold); font-size: 1.2rem;">info</span>
-                        <span>Insumos recomendados para mezcla: <strong>197 kg de Paja de Trigo/Avena</strong> y <strong>49 kg de Borra de Café</strong> (20%).</span>
-                    </div>
-                </div>
+                <h3 style="font-family: var(--font-display); font-size: 1.4rem; margin-bottom: 0.5rem;">Predicciones de Ventas</h3>
+                <p style="color: var(--text-muted); font-size: 0.9rem;">No hay datos de ventas para proyectar.</p>
             </div>
 
             <!-- Vista Asignaciones Laborales y Tareas -->
@@ -494,6 +398,6 @@
             </form>
         </div>
     </div>
-    <script src="app.js"></script>
+    <script src="app.js?v=2"></script>
 </body>
 </html>
