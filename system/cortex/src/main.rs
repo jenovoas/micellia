@@ -2031,6 +2031,37 @@ FwIDAQAB
     const ONE_500G: &str = r#"[{"product_id":"ostra-500","quantity":1}]"#;
 
     #[tokio::test]
+    async fn only_micelia_staff_profiles_manage_orders() {
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+        let body = checkout_body("ana@cliente.cl", ONE_500G);
+        assert_eq!(call(&state, "POST", "/api/store/checkout", "", &body).await.0, 200);
+        let change = r#"{"order_id":1,"new_status":"En Reparto"}"#;
+        let auth = |tenant: &str, profile: Option<&str>| {
+            let claims = test_claims(Some(tenant), "client", profile);
+            format!("Authorization: Bearer {}\r\n", sign_test_jwt(&claims))
+        };
+
+        for profile in ["employee", "technician"] {
+            let staff = auth("micelia", Some(profile));
+            let (status, list) = call(&state, "GET", "/api/orders", &staff, "").await;
+            assert_eq!((status, list.as_array().unwrap().len()), (200, 1));
+            let (status, _) = call(&state, "PUT", "/api/orders/status", &staff, change).await;
+            assert_eq!(status, 200);
+
+            // El mismo perfil en otro inquilino no gestiona ni alcanza micelia.
+            let foreign = auth("laespiguita", Some(profile));
+            let (status, _) = call(&state, "PUT", "/api/orders/status", &foreign, change).await;
+            assert_eq!(status, 403);
+            let crossed = format!("{}X-Tenant-Id: micelia\r\n", foreign);
+            assert_eq!(call(&state, "GET", "/api/orders", &crossed, "").await.0, 403);
+        }
+
+        let no_profile = auth("micelia", None);
+        let (status, _) = call(&state, "PUT", "/api/orders/status", &no_profile, change).await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
     async fn client_only_sees_own_orders_and_cannot_change_status() {
         let state = test_state(Some("m2m-secret"), Some(TEST_RSA_PUBLIC_PEM));
         for email in ["ana@cliente.cl", "luis@cliente.cl"] {
@@ -2047,7 +2078,7 @@ FwIDAQAB
         assert_eq!(list.as_array().unwrap().len(), 1);
         assert_eq!(list[0]["customer_email"], "ana@cliente.cl");
 
-        for profile in ["client", "monitoring", "employee", "technician"] {
+        for profile in ["client", "monitoring"] {
             let nobody = bearer("client", profile, None);
             let (_, list) = call(&state, "GET", "/api/orders", &nobody, "").await;
             assert!(list.as_array().unwrap().is_empty());

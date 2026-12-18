@@ -41,11 +41,19 @@ pub struct AuthContext {
     pub is_machine: bool,
 }
 
+/// Inquilino del portal cuyo personal gestiona los pedidos de la tienda.
+const STAFF_TENANT_ID: &str = "micelia";
+
 impl AuthContext {
-    /// Administración del portal o integración máquina-a-máquina. Cualquier otro
-    /// JWT (rol `client`) queda limitado a sus propios pedidos.
+    /// Administración del portal, integración máquina-a-máquina o personal de
+    /// Micelia. El portal emite al personal con rol `client`; lo distingue el
+    /// claim firmado `profile` (rol de su membresía en el inquilino `tenantId`).
     pub fn manages_orders(&self) -> bool {
-        self.is_machine || self.role == "admin"
+        self.is_machine
+            || self.role == "admin"
+            || (self.role == "client"
+                && self.tenant_id == STAFF_TENANT_ID
+                && matches!(self.profile.as_str(), "employee" | "technician"))
     }
 
     pub fn can_see_order_of(&self, customer_email: &str) -> bool {
