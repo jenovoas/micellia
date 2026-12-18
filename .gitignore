@@ -8,6 +8,8 @@
 *.log
 .env
 .env.*
+!.env.example
+!.env.*.example
 
 # OS generated files
 .DS_Store

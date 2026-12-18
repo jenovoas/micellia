@@ -4,9 +4,9 @@ services:
     container_name: micelia-db
     restart: unless-stopped
     environment:
-      POSTGRES_DB: micelia
-      POSTGRES_USER: micelia
-      POSTGRES_PASSWORD: micelia_prod_secret_change_me
+      POSTGRES_DB: ${POSTGRES_DB:-micelia}
+      POSTGRES_USER: ${POSTGRES_USER:-micelia}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     volumes:
       - micelia-db-data:/var/lib/postgresql/data
     healthcheck:
@@ -39,14 +39,17 @@ services:
     container_name: micelia-cortex
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://micelia:micelia_prod_secret_change_me@micelia-db:5432/micelia
-      REDIS_URL: redis://micelia-redis:6379/
-      PORT: 8080
+      DATABASE_URL: ${DATABASE_URL:-}
+      REDIS_URL: ${REDIS_URL:-redis://micelia-redis:6379/}
+      PORT: ${PORT:-8080}
       # Puerto TCP 4000 (telemetría Yatra S60 sin autenticación): restringido a loopback y no publicado en ports.
       # Si futuros nodos IoT en micelia-net requieren acceso interno, ajustar TCP_BIND_ADDR explícitamente sin exponer ports al host.
-      TCP_BIND_ADDR: 127.0.0.1
-      TCP_PORT: 4000
-      STATIC_DIR: /app/dashboard
+      TCP_BIND_ADDR: ${TCP_BIND_ADDR:-127.0.0.1}
+      TCP_PORT: ${TCP_PORT:-4000}
+      STATIC_DIR: ${STATIC_DIR:-/app/dashboard}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
+      JWT_ISSUER: ${JWT_ISSUER:-urn:pinguinoseguro:auth}
+      DEFAULT_TENANT_ID: ${DEFAULT_TENANT_ID:-micelia}
       ORDERS_API_TOKEN: ${ORDERS_API_TOKEN:-}
     depends_on:
       micelia-db:

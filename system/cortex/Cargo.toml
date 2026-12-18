@@ -18,3 +18,5 @@ tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 axum = { version = "0.7", features = ["ws"] }
 tower-http = { version = "0.5", features = ["cors", "fs"] }
 sha2 = "0.10"
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+base64 = "0.22"
