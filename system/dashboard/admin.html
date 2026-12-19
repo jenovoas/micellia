@@ -72,10 +72,6 @@
                     <span class="pulse-dot green"></span>
                     <span class="status-text">Cortex Online (v1.0)</span>
                 </div>
-                <button id="btn-api-token" class="btn btn-secondary" style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 0.5rem; padding: 0.6rem; font-size: 0.85rem; border: 1px solid rgba(195,181,159,0.3); background: rgba(0,0,0,0.2); color: var(--accent-gold); border-radius: 10px; cursor: pointer; transition: all 0.3s ease;">
-                    <span class="material-symbols-outlined" style="font-size: 1.1rem;">key</span>
-                    Sesión JWT / Tenant
-                </button>
                 <button id="btn-logout" class="btn btn-secondary" style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 0.5rem; padding: 0.6rem; font-size: 0.85rem; border: 1px solid rgba(195,181,159,0.3); background: rgba(0,0,0,0.2); color: var(--accent-gold); border-radius: 10px; cursor: pointer; transition: all 0.3s ease;">
                     <span class="material-symbols-outlined" style="font-size: 1.1rem;">logout</span>
                     Cerrar Sesión
@@ -380,24 +376,15 @@
         <div class="glass-card" style="max-width: 460px; width: 100%; padding: 2rem; border: 1px solid rgba(195,181,159,0.35); border-radius: 18px;">
             <h2 style="color: var(--accent-gold); margin-top: 0; font-family: var(--font-display);">Autenticación Requerida</h2>
             <p style="color: var(--text-muted); font-size: 0.92rem; line-height: 1.5;">
-                Este panel multi-tenant requiere una sesión válida firmada con <strong>JWT RS256</strong> de PinguinoSeguro.
+                El panel es para el personal de Micelia. Ingresa con tu cuenta del portal de PinguinoSeguro.
             </p>
             <div style="display: flex; flex-direction: column; gap: 0.75rem; margin: 1.25rem 0;">
-                <a href="https://pinguinoseguro.cl/portal/login" class="btn btn-primary" style="text-align: center; text-decoration: none; padding: 0.75rem 1rem;">Iniciar sesión en Portal PinguinoSeguro</a>
-            </div>
-            <form id="auth-gate-form" style="display: flex; flex-direction: column; gap: 0.75rem; border-top: 1px solid rgba(195,181,159,0.18); padding-top: 1rem;">
-                <label for="auth-gate-token" style="font-size: 0.82rem; color: var(--text-muted);">O pega un JWT RS256 (o token M2M) en esta pestaña:</label>
-                <input id="auth-gate-token" type="password" placeholder="eyJhbGciOiJSUzI1NiIs..." style="width: 100%; background: rgba(0,0,0,0.35); border: 1px solid rgba(195,181,159,0.25); border-radius: 8px; padding: 0.6rem; color: #fff;">
-                <label for="auth-gate-tenant" style="font-size: 0.82rem; color: var(--text-muted);">Organización (<code>X-Tenant-Id</code>, opcional para JWT de cliente):</label>
-                <input id="auth-gate-tenant" type="text" placeholder="micelia" style="width: 100%; background: rgba(0,0,0,0.35); border: 1px solid rgba(195,181,159,0.25); border-radius: 8px; padding: 0.6rem; color: #fff;">
-                <div style="display: flex; gap: 0.75rem; margin-top: 0.25rem;">
-                    <button type="submit" class="btn btn-primary" style="flex: 1; padding: 0.65rem;">Validar Sesión</button>
-                    <a href="index.html" class="btn btn-secondary" style="text-decoration: none; padding: 0.65rem 1rem;">Ir a Tienda</a>
-                </div>
+                <a href="/api/auth/portal/start" class="btn btn-primary" style="text-align: center; text-decoration: none; padding: 0.75rem 1rem;">Ingresar (personal)</a>
+                <a href="index.html" class="btn btn-secondary" style="text-align: center; text-decoration: none; padding: 0.65rem 1rem;">Ir a Tienda</a>
                 <p id="auth-gate-error" style="display: none; color: #f87171; font-size: 0.85rem; margin: 0;"></p>
-            </form>
+            </div>
         </div>
     </div>
-    <script src="app.js?v=2"></script>
+    <script src="app.js?v=3"></script>
 </body>
 </html>

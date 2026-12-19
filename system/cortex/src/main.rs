@@ -1,5 +1,6 @@
 mod auth;
 mod catalog;
+mod portal;
 mod truthsync;
 
 use std::{
@@ -9,7 +10,7 @@ use std::{
         atomic::{AtomicI32, Ordering},
         Arc,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -17,7 +18,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Extension, Path, Query, State,
     },
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
     response::IntoResponse,
     routing::{get, post, put},
     Json, Router,
@@ -26,13 +27,13 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
 use tokio::sync::{broadcast, RwLock};
-use tower_http::cors::CorsLayer;
 
 use crate::auth::{
-    authenticate_request, check_tenant_active, is_valid_tenant_id, parse_jwt_issuer,
-    parse_jwt_public_key, parse_non_empty_env, AuthContext, AuthError,
+    authenticate_request, check_tenant_active, extract_cookie_value, is_valid_tenant_id,
+    parse_jwt_issuer, parse_jwt_public_key, parse_non_empty_env, AuthContext, AuthError,
 };
 use crate::catalog::OrderLine;
+use crate::portal::{PortalStore, CALLBACK_PATH, LOGIN_COOKIE, SESSION_COOKIE};
 use crate::truthsync::{
     compute_ledger_signature, compute_order_signature, compute_order_status_signature,
     verify_ledger_chain, LedgerRecord, OrderRecord, GENESIS_SIGNATURE,
@@ -127,6 +128,8 @@ struct AppState {
     orders_api_token: Option<String>,
     jwt_decoding_key: Option<jsonwebtoken::DecodingKey>,
     jwt_issuer: String,
+    /// Ingreso con la cuenta del portal; sin configurar, ningún usuario entra.
+    portal: Option<PortalStore>,
     default_tenant_id: String,
     /// Solo desarrollo: aceptar pedidos en memoria cuando no hay PostgreSQL.
     allow_memory_orders: bool,
@@ -225,6 +228,7 @@ async fn main() {
         orders_api_token,
         jwt_decoding_key,
         jwt_issuer,
+        portal: PortalStore::from_env(),
         default_tenant_id,
         allow_memory_orders: std::env::var("MICELIA_ALLOW_MEMORY_ORDERS").is_ok_and(|v| v == "1"),
         memory_orders: RwLock::new(HashMap::new()),
@@ -368,12 +372,9 @@ async fn init_pg_schema(client: &tokio_postgres::Client, default_tenant_id: &str
 }
 
 fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
-    let ws_route = Router::new()
-        .route("/ws", get(ws_handler))
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            require_ws_auth,
-        ));
+    let ws_route = Router::new().route("/ws", get(ws_handler)).route_layer(
+        axum::middleware::from_fn_with_state(state.clone(), require_ws_auth),
+    );
 
     let protected_routes = Router::new()
         .route("/api/auth/session", get(get_auth_session))
@@ -389,14 +390,16 @@ fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
         .route("/health", get(health_handler))
         .route("/api/store/catalog", get(get_store_catalog))
         .route("/api/store/checkout", post(public_checkout))
-        .route("/api/store/orders/:id", get(get_public_order_status));
+        .route("/api/store/orders/:id", get(get_public_order_status))
+        .route("/api/auth/portal/start", get(portal_login_start))
+        .route(CALLBACK_PATH, get(portal_login_callback))
+        .route("/api/auth/portal/logout", post(portal_logout));
 
     Router::new()
         .merge(public_routes)
         .merge(ws_route)
         .merge(protected_routes)
         .fallback_service(tower_http::services::ServeDir::new(static_dir))
-        .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
@@ -506,8 +509,27 @@ async fn health_handler() -> impl IntoResponse {
 
 async fn require_auth(
     State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let writes = !matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS");
+    authorize_request(state, request, next, false, writes).await
+}
+
+async fn require_ws_auth(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    authorize_request(state, request, next, true, true).await
+}
+
+async fn authorize_request(
+    state: Arc<AppState>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
+    allow_query: bool,
+    needs_origin: bool,
 ) -> axum::response::Response {
     let auth = match authenticate_request(
         state.jwt_decoding_key.as_ref(),
@@ -515,11 +537,22 @@ async fn require_auth(
         state.orders_api_token.as_deref(),
         request.headers(),
         request.uri(),
-        false,
+        allow_query,
     ) {
         Ok(ctx) => ctx,
         Err(err) => return err.into_response(),
     };
+
+    // La cookie viaja sola desde cualquier subdominio: se exige el origen propio.
+    let by_cookie = !request.headers().contains_key(header::AUTHORIZATION)
+        && !request.headers().contains_key("x-api-key");
+    if needs_origin && by_cookie && !own_origin(&state, request.headers()) {
+        return AuthError::forbidden("bad_origin", "Origen no autorizado").into_response();
+    }
+
+    if let Err(err) = check_store_session(&state, &auth).await {
+        return err.into_response();
+    }
 
     if let Err(err) = check_tenant_active(state.pg_client.as_ref(), &auth.tenant_id).await {
         return err.into_response();
@@ -529,29 +562,158 @@ async fn require_auth(
     next.run(request).await
 }
 
-async fn require_ws_auth(
+fn own_origin(state: &AppState, headers: &HeaderMap) -> bool {
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    state
+        .portal
+        .as_ref()
+        .is_some_and(|portal| origin == Some(portal.origin.as_str()))
+}
+
+/// Las sesiones de usuario valen mientras el portal las confirme (falla cerrado).
+async fn check_store_session(state: &AppState, auth: &AuthContext) -> Result<(), AuthError> {
+    if auth.is_machine {
+        return Ok(());
+    }
+    let unavailable =
+        || AuthError::unavailable("portal_unavailable", "No se pudo validar la sesión");
+    let portal = state.portal.as_ref().ok_or_else(unavailable)?;
+    let id = auth.session_id.as_deref().unwrap_or_default();
+    match portal.is_active(id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(AuthError::unauthorized("session_revoked", "Sesión cerrada")),
+        Err(()) => Err(unavailable()),
+    }
+}
+
+fn see_other(location: &str, cookies: &[String]) -> axum::response::Response {
+    let mut response = StatusCode::SEE_OTHER.into_response();
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(location) {
+        headers.insert(header::LOCATION, value);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    for cookie in cookies {
+        if let Ok(value) = HeaderValue::from_str(cookie) {
+            headers.append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+fn host_cookie(name: &str, value: &str, max_age: u64) -> String {
+    format!("{name}={value}; Max-Age={max_age}; Path=/; HttpOnly; Secure; SameSite=Lax")
+}
+
+async fn portal_login_start(State(state): State<Arc<AppState>>) -> axum::response::Response {
+    let Some(portal) = state.portal.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (login_state, verifier, url) = portal.begin_login();
+    let cookie = host_cookie(LOGIN_COOKIE, &format!("{login_state}.{verifier}"), 600);
+    see_other(&url, &[cookie])
+}
+
+#[derive(Debug, Deserialize)]
+struct PortalCallback {
+    state: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+async fn portal_login_callback(
     State(state): State<Arc<AppState>>,
-    mut request: axum::extract::Request,
-    next: axum::middleware::Next,
+    Query(query): Query<PortalCallback>,
+    headers: HeaderMap,
 ) -> axum::response::Response {
-    let auth = match authenticate_request(
-        state.jwt_decoding_key.as_ref(),
-        &state.jwt_issuer,
-        state.orders_api_token.as_deref(),
-        request.headers(),
-        request.uri(),
-        true,
-    ) {
-        Ok(ctx) => ctx,
-        Err(err) => return err.into_response(),
+    let Some(portal) = state.portal.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let clear = host_cookie(LOGIN_COOKIE, "", 0);
+    let fail = |reason: &str| see_other(&format!("/admin.html?login={reason}"), &[clear.clone()]);
+
+    let pending = extract_cookie_value(&headers, LOGIN_COOKIE);
+    let Some((expected, verifier)) = pending.as_deref().and_then(|v| v.split_once('.')) else {
+        return fail("failed");
+    };
+    if query.state.as_deref() != Some(expected) {
+        return fail("failed");
+    }
+    if query.error.is_some() {
+        return fail("denied");
+    }
+    let Some(code) = query.code.as_deref() else {
+        return fail("failed");
+    };
+    let Ok(token) = portal.exchange(code, verifier).await else {
+        return fail("failed");
     };
 
-    if let Err(err) = check_tenant_active(state.pg_client.as_ref(), &auth.tenant_id).await {
-        return err.into_response();
+    // Se valida el token recibido con las mismas reglas que cualquier petición.
+    let mut presented = HeaderMap::new();
+    let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {token}")) else {
+        return fail("failed");
+    };
+    presented.insert(header::AUTHORIZATION, bearer);
+    let auth = authenticate_request(
+        state.jwt_decoding_key.as_ref(),
+        &state.jwt_issuer,
+        None,
+        &presented,
+        &Uri::from_static("/"),
+        false,
+    );
+    match auth {
+        Ok(auth) if !auth.is_machine && auth.manages_orders() => see_other(
+            "/admin.html",
+            &[host_cookie(SESSION_COOKIE, &token, 3600), clear],
+        ),
+        _ => fail("denied"),
     }
+}
 
-    request.extensions_mut().insert(auth);
-    next.run(request).await
+async fn portal_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if !own_origin(&state, &headers) {
+        return AuthError::forbidden("bad_origin", "Origen no autorizado").into_response();
+    }
+    let token = extract_cookie_value(&headers, SESSION_COOKIE);
+    let mut revoked = true;
+    if let (Some(token), Some(portal)) = (token, state.portal.as_ref()) {
+        let mut presented = HeaderMap::new();
+        if let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {token}")) {
+            presented.insert(header::AUTHORIZATION, bearer);
+        }
+        // Un token inválido o vencido ya no da acceso: no hay nada que revocar.
+        if let Ok(auth) = authenticate_request(
+            state.jwt_decoding_key.as_ref(),
+            &state.jwt_issuer,
+            None,
+            &presented,
+            &Uri::from_static("/"),
+            false,
+        ) {
+            if let Some(id) = auth.session_id.as_deref() {
+                revoked = portal.revoke(id).await.is_ok();
+            }
+        }
+    }
+    let status = if revoked {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let mut response = (status, Json(serde_json::json!({ "revoked": revoked }))).into_response();
+    if let Ok(value) = HeaderValue::from_str(&host_cookie(SESSION_COOKIE, "", 0)) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
 }
 
 async fn get_auth_session(Extension(auth): Extension<AuthContext>) -> impl IntoResponse {
@@ -831,7 +993,14 @@ async fn update_order_status(
         ));
     }
 
-    match update_tenant_order_status(&state, &auth.tenant_id, payload.order_id, &payload.new_status).await {
+    match update_tenant_order_status(
+        &state,
+        &auth.tenant_id,
+        payload.order_id,
+        &payload.new_status,
+    )
+    .await
+    {
         Some((prev_sig, signature)) => Ok(Json(serde_json::json!({
             "status": "success",
             "tenant_id": auth.tenant_id,
@@ -1369,9 +1538,22 @@ async fn handle_websocket(mut socket: WebSocket, state: Arc<AppState>, auth: Aut
     }
 
     let mut rx = state.tx.subscribe();
+    // Un socket abierto se cierra si la sesión deja de estar vigente.
+    let period = state
+        .portal
+        .as_ref()
+        .map_or(Duration::from_secs(60), |portal| portal.ttl)
+        .max(Duration::from_millis(50));
+    let mut recheck = tokio::time::interval(period);
 
     loop {
         tokio::select! {
+            _ = recheck.tick() => {
+                if check_store_session(&state, &auth).await.is_err() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             Ok(event) = rx.recv() => {
                 // Aislamiento estricto por tenant_id en WebSocket
                 let visible = event
@@ -1445,7 +1627,10 @@ async fn handle_websocket(mut socket: WebSocket, state: Arc<AppState>, auth: Aut
             }
         }
     }
-    println!("WebSocket: Cliente del Dashboard desconectado (tenant={}).", tenant_id);
+    println!(
+        "WebSocket: Cliente del Dashboard desconectado (tenant={}).",
+        tenant_id
+    );
 }
 
 #[cfg(test)]
@@ -1504,6 +1689,7 @@ mod saas_auth_and_tenant_tests {
     use crate::auth::{
         constant_time_eq, parse_jwt_public_key, parse_non_empty_env, JwtClaims, DEFAULT_JWT_ISSUER,
     };
+    use crate::portal::{challenge, PortalStore};
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     use std::collections::HashMap;
     use std::sync::{atomic::AtomicI32, Arc};
@@ -1575,7 +1761,8 @@ FwIDAQAB
             profile: profile.map(str::to_string),
             email: Some("operador@micelia.cl".to_string()),
             session_id: Some("sess-1".to_string()),
-            token_type: Some("session".to_string()),
+            token_type: Some("store-session".to_string()),
+            aud: Some("micelia-store".to_string()),
             exp: now + 3600,
             iat: Some(now),
             iss: Some(DEFAULT_JWT_ISSUER.to_string()),
@@ -1597,6 +1784,7 @@ FwIDAQAB
             orders_api_token: orders_api_token.map(str::to_string),
             jwt_decoding_key: parse_jwt_public_key(jwt_public_pem.map(str::to_string)),
             jwt_issuer: DEFAULT_JWT_ISSUER.to_string(),
+            portal: Some(fake_portal(FakePortal::default())),
             default_tenant_id: DEFAULT_TENANT_ID.to_string(),
             allow_memory_orders: true,
             memory_orders: RwLock::new(HashMap::new()),
@@ -1684,7 +1872,9 @@ FwIDAQAB
     #[test]
     fn sanitize_database_url_redacts_credentials_and_query_params() {
         assert_eq!(
-            sanitize_database_url("postgresql://postgres:supersecret@db.micelia.local:5432/micelia"),
+            sanitize_database_url(
+                "postgresql://postgres:supersecret@db.micelia.local:5432/micelia"
+            ),
             "postgresql://db.micelia.local:5432/micelia"
         );
         assert_eq!(
@@ -1710,15 +1900,18 @@ FwIDAQAB
             "postgresql://<redacted>"
         );
         assert_eq!(
-            sanitize_database_url("host=localhost port=5432 dbname=micelia user=postgres password=secret"),
+            sanitize_database_url(
+                "host=localhost port=5432 dbname=micelia user=postgres password=secret"
+            ),
             "<redacted>"
         );
     }
 
     #[test]
     fn sanitize_database_url_redacts_passwords_with_delimiters() {
-        let with_slash =
-            sanitize_database_url("postgres://user:pass/with/slash@db:5432/mydb?sslmode=require#frag");
+        let with_slash = sanitize_database_url(
+            "postgres://user:pass/with/slash@db:5432/mydb?sslmode=require#frag",
+        );
         assert_eq!(with_slash, "postgres://db:5432/mydb");
         assert!(!with_slash.contains("user"));
         assert!(!with_slash.contains("pass/with/slash"));
@@ -1729,8 +1922,7 @@ FwIDAQAB
         assert!(!with_query.contains("alice"));
         assert!(!with_query.contains("p?ss"));
 
-        let with_fragment =
-            sanitize_database_url("postgres://alice:p#ss#word@db:5432/mydb#frag");
+        let with_fragment = sanitize_database_url("postgres://alice:p#ss#word@db:5432/mydb#frag");
         assert_eq!(with_fragment, "postgres://db:5432/mydb");
         assert!(!with_fragment.contains("alice"));
         assert!(!with_fragment.contains("p#ss"));
@@ -1741,8 +1933,7 @@ FwIDAQAB
         assert!(!with_all.contains("admin"));
         assert!(!with_all.contains("p@ss"));
 
-        let missing_at_userinfo =
-            sanitize_database_url("postgres://user:secret_pass/mydb");
+        let missing_at_userinfo = sanitize_database_url("postgres://user:secret_pass/mydb");
         assert_eq!(missing_at_userinfo, "postgres://<redacted>");
         assert!(!missing_at_userinfo.contains("secret_pass"));
     }
@@ -1872,14 +2063,18 @@ FwIDAQAB
     async fn orders_and_truthsync_are_strictly_isolated_and_chained_per_tenant() {
         let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
         let jwt_a = sign_test_jwt(&test_claims(Some("micelia"), "admin", Some("portal_admin")));
-        let jwt_b = sign_test_jwt(&test_claims(Some("laespiguita"), "admin", Some("portal_admin")));
+        let jwt_b = sign_test_jwt(&test_claims(
+            Some("laespiguita"),
+            "admin",
+            Some("portal_admin"),
+        ));
 
         // Crear pedido en tenant A (micelia)
         let order_a = r#"{"customer_name":"Ana","customer_email":"ana@micelia.cl","lines":[{"product_id":"ostra-500","quantity":1}]}"#;
         let (s1, b1) = send_http(
             state.clone(),
             &format!(
-                "POST /api/orders HTTP/1.1\r\nHost: localhost\r\nCookie: session={}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "POST /api/orders HTTP/1.1\r\nHost: localhost\r\nCookie: __Host-micelia-session={}\r\nOrigin: https://micelia.pinguinoseguro.cl\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 jwt_a,
                 order_a.len(),
                 order_a
@@ -2031,14 +2226,58 @@ FwIDAQAB
     const ONE_500G: &str = r#"[{"product_id":"ostra-500","quantity":1}]"#;
 
     #[tokio::test]
+    async fn only_micelia_staff_profiles_manage_orders() {
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+        let body = checkout_body("ana@cliente.cl", ONE_500G);
+        assert_eq!(
+            call(&state, "POST", "/api/store/checkout", "", &body)
+                .await
+                .0,
+            200
+        );
+        let change = r#"{"order_id":1,"new_status":"En Reparto"}"#;
+        let auth = |tenant: &str, profile: Option<&str>| {
+            let claims = test_claims(Some(tenant), "client", profile);
+            format!("Authorization: Bearer {}\r\n", sign_test_jwt(&claims))
+        };
+
+        for profile in ["client", "employee", "technician"] {
+            let staff = auth("micelia", Some(profile));
+            let (status, list) = call(&state, "GET", "/api/orders", &staff, "").await;
+            assert_eq!((status, list.as_array().unwrap().len()), (200, 1));
+            let (status, _) = call(&state, "PUT", "/api/orders/status", &staff, change).await;
+            assert_eq!(status, 200);
+
+            // El mismo perfil en otro inquilino no gestiona ni alcanza micelia.
+            let foreign = auth("laespiguita", Some(profile));
+            let (status, _) = call(&state, "PUT", "/api/orders/status", &foreign, change).await;
+            assert_eq!(status, 403);
+            let crossed = format!("{}X-Tenant-Id: micelia\r\n", foreign);
+            assert_eq!(
+                call(&state, "GET", "/api/orders", &crossed, "").await.0,
+                403
+            );
+        }
+
+        let no_profile = auth("micelia", None);
+        let (status, _) = call(&state, "PUT", "/api/orders/status", &no_profile, change).await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
     async fn client_only_sees_own_orders_and_cannot_change_status() {
         let state = test_state(Some("m2m-secret"), Some(TEST_RSA_PUBLIC_PEM));
         for email in ["ana@cliente.cl", "luis@cliente.cl"] {
             let body = checkout_body(email, ONE_500G);
-            assert_eq!(call(&state, "POST", "/api/store/checkout", "", &body).await.0, 200);
+            assert_eq!(
+                call(&state, "POST", "/api/store/checkout", "", &body)
+                    .await
+                    .0,
+                200
+            );
         }
 
-        let ana = bearer("client", "client", Some("Ana@Cliente.cl"));
+        let ana = bearer("client", "monitoring", Some("Ana@Cliente.cl"));
         let admin = bearer("admin", "portal_admin", Some("admin@micelia.cl"));
         let service = "X-API-Key: m2m-secret\r\nX-Tenant-Id: micelia\r\n";
 
@@ -2047,7 +2286,7 @@ FwIDAQAB
         assert_eq!(list.as_array().unwrap().len(), 1);
         assert_eq!(list[0]["customer_email"], "ana@cliente.cl");
 
-        for profile in ["client", "monitoring", "employee", "technician"] {
+        for profile in ["monitoring"] {
             let nobody = bearer("client", profile, None);
             let (_, list) = call(&state, "GET", "/api/orders", &nobody, "").await;
             assert!(list.as_array().unwrap().is_empty());
@@ -2056,23 +2295,39 @@ FwIDAQAB
             assert_eq!(status, 403);
         }
         let change = r#"{"order_id":1,"new_status":"Entregado"}"#;
-        assert_eq!(call(&state, "PUT", "/api/orders/status", &ana, change).await.0, 403);
+        assert_eq!(
+            call(&state, "PUT", "/api/orders/status", &ana, change)
+                .await
+                .0,
+            403
+        );
         let (_, verify) = call(&state, "GET", "/api/truthsync/verify", &ana, "").await;
         assert_eq!(verify["orders_count"], 1);
 
         let foreign = checkout_body("luis@cliente.cl", ONE_500G);
-        assert_eq!(call(&state, "POST", "/api/orders", &ana, &foreign).await.0, 403);
+        assert_eq!(
+            call(&state, "POST", "/api/orders", &ana, &foreign).await.0,
+            403
+        );
         let own = checkout_body("ana@cliente.cl", ONE_500G);
         assert_eq!(call(&state, "POST", "/api/orders", &ana, &own).await.0, 200);
 
         for staff in [admin.as_str(), service] {
             let (_, list) = call(&state, "GET", "/api/orders", staff, "").await;
             assert_eq!(list.as_array().unwrap().len(), 3);
-            assert_eq!(call(&state, "PUT", "/api/orders/status", staff, change).await.0, 200);
+            assert_eq!(
+                call(&state, "PUT", "/api/orders/status", staff, change)
+                    .await
+                    .0,
+                200
+            );
             for bad in ["Pagado", "entregado", "", "<img>"] {
                 let body = format!(r#"{{"order_id":1,"new_status":"{}"}}"#, bad);
                 let (status, json) = call(&state, "PUT", "/api/orders/status", staff, &body).await;
-                assert_eq!((status, json["error"].as_str()), (400, Some("invalid_status")));
+                assert_eq!(
+                    (status, json["error"].as_str()),
+                    (400, Some("invalid_status"))
+                );
             }
         }
     }
@@ -2101,13 +2356,28 @@ FwIDAQAB
             r#"[{"product_id":"ostra-500","quantity":101}]"#,
         ] {
             let body = checkout_body("ana@cliente.cl", lines);
-            assert_eq!(call(&state, "POST", "/api/store/checkout", "", &body).await.0, 400, "{lines}");
-            assert_eq!(call(&state, "POST", "/api/orders", service, &body).await.0, 400, "{lines}");
+            assert_eq!(
+                call(&state, "POST", "/api/store/checkout", "", &body)
+                    .await
+                    .0,
+                400,
+                "{lines}"
+            );
+            assert_eq!(
+                call(&state, "POST", "/api/orders", service, &body).await.0,
+                400,
+                "{lines}"
+            );
         }
         for quantity in ["-1", "1.5"] {
             let lines = format!(r#"[{{"product_id":"ostra-500","quantity":{quantity}}}]"#);
             let body = checkout_body("ana@cliente.cl", &lines);
-            assert_eq!(call(&state, "POST", "/api/store/checkout", "", &body).await.0, 422);
+            assert_eq!(
+                call(&state, "POST", "/api/store/checkout", "", &body)
+                    .await
+                    .0,
+                422
+            );
         }
     }
 
@@ -2131,24 +2401,323 @@ FwIDAQAB
     async fn ws_accepts_rs256_jwt_and_rejects_missing_or_cross_tenant() {
         let state = test_state(Some("m2m-secret"), Some(TEST_RSA_PUBLIC_PEM));
         let jwt = sign_test_jwt(&test_claims(Some("micelia"), "client", Some("monitoring")));
+        let cookie = format!("Cookie: __Host-micelia-session={}\r\n", jwt);
+        let own = format!("{}Origin: {}\r\n", cookie, STORE_ORIGIN);
+        let sibling = format!("{}Origin: https://otro.pinguinoseguro.cl\r\n", cookie);
 
         assert_eq!(send_ws(state.clone(), "/ws", "").await, 401);
         assert_eq!(
-            send_ws(
-                state.clone(),
-                &format!("/ws?token={}&tenant_id=impacta", jwt),
-                ""
-            )
-            .await,
+            send_ws(state.clone(), "/ws?tenant_id=impacta", &own).await,
             403
         );
+        assert_eq!(send_ws(state.clone(), "/ws", &own).await, 101);
+        assert_eq!(send_ws(state.clone(), "/ws", &cookie).await, 403);
+        assert_eq!(send_ws(state.clone(), "/ws", &sibling).await, 403);
+        // El token en la dirección ya no se admite.
         assert_eq!(
             send_ws(state.clone(), &format!("/ws?token={}", jwt), "").await,
-            101
+            401
         );
         assert_eq!(
-            send_ws(state, "/ws?token=m2m-secret&tenant_id=micelia", "").await,
+            send_ws(state, "/ws?tenant_id=micelia", "X-API-Key: m2m-secret\r\n").await,
             101
         );
+    }
+
+    const STORE_ORIGIN: &str = "https://micelia.pinguinoseguro.cl";
+    const STORE_SECRET: &str = "test-store-secret-test-store-secret";
+
+    #[derive(Clone, Default)]
+    struct FakePortal {
+        revoked: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        verifiers: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// Portal simulado: exige el secreto y devuelve como token el propio código.
+    fn fake_portal(fake: FakePortal) -> PortalStore {
+        use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+
+        async fn handle(
+            State(fake): State<FakePortal>,
+            axum::extract::Path(action): axum::extract::Path<String>,
+            headers: HeaderMap,
+            Json(body): Json<serde_json::Value>,
+        ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
+            let expected = format!("Bearer {}", STORE_SECRET);
+            if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
+                return Err(axum::http::StatusCode::UNAUTHORIZED);
+            }
+            let text = |name: &str| body[name].as_str().unwrap_or_default().to_string();
+            Ok(Json(match action.as_str() {
+                "token" => {
+                    fake.verifiers.lock().unwrap().push(text("code_verifier"));
+                    serde_json::json!({ "token": text("code") })
+                }
+                "introspect" => serde_json::json!({
+                    "active": !fake.revoked.lock().unwrap().contains(&text("grantId"))
+                }),
+                _ => {
+                    fake.revoked.lock().unwrap().insert(text("grantId"));
+                    serde_json::json!({ "success": true })
+                }
+            }))
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let listener = TcpListener::from_std(listener).unwrap();
+        let app = Router::new()
+            .route("/api/auth/store/:action", post(handle))
+            .with_state(fake);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        PortalStore::new(&url, STORE_SECRET, STORE_ORIGIN).unwrap()
+    }
+
+    fn state_with_portal(portal: Option<PortalStore>) -> Arc<AppState> {
+        let mut state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+        Arc::get_mut(&mut state).unwrap().portal = portal;
+        state
+    }
+
+    fn header_value(response: &str, prefix: &str) -> Option<String> {
+        response
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| {
+                let (name, value) = line.split_once(": ")?;
+                let full = format!("{}: {}", name.to_ascii_lowercase(), value);
+                full.strip_prefix(prefix).map(str::to_string)
+            })
+    }
+
+    async fn get_raw(state: &Arc<AppState>, path: &str, headers: &str) -> (u16, String) {
+        send_http(
+            state.clone(),
+            &format!(
+                "GET {} HTTP/1.1\r\nHost: localhost\r\n{}Connection: close\r\n\r\n",
+                path, headers
+            ),
+        )
+        .await
+    }
+
+    fn store_token(profile: &str) -> String {
+        sign_test_jwt(&test_claims(Some("micelia"), "client", Some(profile)))
+    }
+
+    #[tokio::test]
+    async fn portal_login_binds_state_and_pkce_and_sets_host_cookie() {
+        let fake = FakePortal::default();
+        let state = state_with_portal(Some(fake_portal(fake.clone())));
+
+        let (status, start) = get_raw(&state, "/api/auth/portal/start", "").await;
+        assert_eq!(status, 303);
+        let location = header_value(&start, "location: ").unwrap();
+        let cookie = header_value(&start, "set-cookie: ").unwrap();
+        for flag in [
+            "HttpOnly",
+            "Secure",
+            "SameSite=Lax",
+            "Path=/",
+            "Max-Age=600",
+        ] {
+            assert!(cookie.contains(flag), "{flag}");
+        }
+        let pending = cookie.split(';').next().unwrap();
+        let (login_state, verifier) = pending
+            .strip_prefix("__Host-micelia-login=")
+            .unwrap()
+            .split_once('.')
+            .unwrap();
+        assert!(location.contains(&format!("state={}&", login_state)));
+        assert!(location.ends_with(&format!("code_challenge={}", challenge(verifier))));
+        assert!(!location.contains(verifier));
+
+        let jar = format!("Cookie: {}\r\n", pending);
+        let callback = |state_value: &str, rest: &str| {
+            format!("/api/auth/portal/callback?state={}&{}", state_value, rest)
+        };
+        let token = store_token("employee");
+        let code = format!("code={}", token);
+
+        // state ajeno o sin cookie: no se canjea nada.
+        for (path, headers) in [
+            (callback("otro", &code), jar.as_str()),
+            (callback(login_state, &code), ""),
+        ] {
+            let (_, response) = get_raw(&state, &path, headers).await;
+            assert_eq!(
+                header_value(&response, "location: ").unwrap(),
+                "/admin.html?login=failed"
+            );
+        }
+        assert!(fake.verifiers.lock().unwrap().is_empty());
+
+        let (_, denied) = get_raw(&state, &callback(login_state, "error=denied"), &jar).await;
+        assert_eq!(
+            header_value(&denied, "location: ").unwrap(),
+            "/admin.html?login=denied"
+        );
+        let other = format!("code={}", store_token("monitoring"));
+        let (_, denied) = get_raw(&state, &callback(login_state, &other), &jar).await;
+        assert_eq!(
+            header_value(&denied, "location: ").unwrap(),
+            "/admin.html?login=denied"
+        );
+        assert!(!denied.contains("__Host-micelia-session"));
+
+        let (status, done) = get_raw(&state, &callback(login_state, &code), &jar).await;
+        assert_eq!(status, 303);
+        assert_eq!(header_value(&done, "location: ").unwrap(), "/admin.html");
+        let session = header_value(&done, "set-cookie: ").unwrap();
+        assert!(session.starts_with(&format!("__Host-micelia-session={};", token)));
+        assert!(session.contains("Max-Age=3600") && session.contains("HttpOnly"));
+        assert_eq!(fake.verifiers.lock().unwrap().last().unwrap(), verifier);
+    }
+
+    #[tokio::test]
+    async fn cookie_writes_and_logout_require_own_origin() {
+        let fake = FakePortal::default();
+        let state = state_with_portal(Some(fake_portal(fake.clone())));
+        let body = checkout_body("ana@cliente.cl", ONE_500G);
+        assert_eq!(
+            call(&state, "POST", "/api/store/checkout", "", &body)
+                .await
+                .0,
+            200
+        );
+
+        let cookie = format!(
+            "Cookie: __Host-micelia-session={}\r\n",
+            store_token("employee")
+        );
+        let own = format!("{}Origin: {}\r\n", cookie, STORE_ORIGIN);
+        let sibling = format!("{}Origin: https://otro.pinguinoseguro.cl\r\n", cookie);
+        let change = r#"{"order_id":1,"new_status":"En Reparto"}"#;
+
+        assert_eq!(call(&state, "GET", "/api/orders", &cookie, "").await.0, 200);
+        for headers in [&cookie, &sibling] {
+            assert_eq!(
+                call(&state, "PUT", "/api/orders/status", headers, change)
+                    .await
+                    .0,
+                403
+            );
+            assert_eq!(
+                call(&state, "POST", "/api/auth/portal/logout", headers, "")
+                    .await
+                    .0,
+                403
+            );
+        }
+        assert_eq!(
+            call(&state, "PUT", "/api/orders/status", &own, change)
+                .await
+                .0,
+            200
+        );
+
+        let (_, cors) = get_raw(
+            &state,
+            "/api/store/catalog",
+            "Origin: https://evil.example\r\n",
+        )
+        .await;
+        assert!(!cors
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"));
+
+        assert_eq!(
+            call(&state, "POST", "/api/auth/portal/logout", &own, "")
+                .await
+                .0,
+            200
+        );
+        assert!(fake.revoked.lock().unwrap().contains("sess-1"));
+        let (status, response) = call(&state, "GET", "/api/orders", &cookie, "").await;
+        assert_eq!(
+            (status, response["error"].as_str()),
+            (401, Some("session_revoked"))
+        );
+    }
+
+    #[tokio::test]
+    async fn open_socket_closes_after_revocation_at_the_portal() {
+        let fake = FakePortal::default();
+        let mut portal = fake_portal(fake.clone());
+        portal.ttl = std::time::Duration::from_millis(100);
+        let state = state_with_portal(Some(portal));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_app(state, ".".to_string());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {}\r\n\r\n",
+            store_token("employee")
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut chunk = [0u8; 1024];
+        assert!(stream.read(&mut chunk).await.unwrap() > 0);
+        fake.revoked.lock().unwrap().insert("sess-1".to_string());
+
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut received = Vec::new();
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                received.extend_from_slice(&chunk[..n]);
+                // Trama de cierre sin cuerpo.
+                if n == 0 || received.ends_with(&[0x88, 0x00]) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sessions_fail_closed_and_portal_session_tokens_are_rejected() {
+        let auth = |token: &str| format!("Authorization: Bearer {}\r\n", token);
+        let good = store_token("employee");
+
+        // Portal caído o sin configurar: se niega la gestión, la compra sigue.
+        let down = PortalStore::new("http://127.0.0.1:1", STORE_SECRET, STORE_ORIGIN).unwrap();
+        for portal in [Some(down), None] {
+            let state = state_with_portal(portal);
+            assert_eq!(
+                call(&state, "GET", "/api/orders", &auth(&good), "").await.0,
+                503
+            );
+            let body = checkout_body("ana@cliente.cl", ONE_500G);
+            assert_eq!(
+                call(&state, "POST", "/api/store/checkout", "", &body)
+                    .await
+                    .0,
+                200
+            );
+        }
+
+        let state = state_with_portal(None);
+        assert_eq!(get_raw(&state, "/api/auth/portal/start", "").await.0, 404);
+
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+        let mut portal_session = test_claims(Some("micelia"), "client", Some("employee"));
+        portal_session.token_type = Some("session".to_string());
+        portal_session.aud = None;
+        let mut wrong_audience = test_claims(Some("micelia"), "client", Some("employee"));
+        wrong_audience.aud = Some("otra".to_string());
+        let mut without_grant = test_claims(Some("micelia"), "client", Some("employee"));
+        without_grant.session_id = None;
+        for claims in [portal_session, wrong_audience, without_grant] {
+            let header = auth(&sign_test_jwt(&claims));
+            assert_eq!(call(&state, "GET", "/api/orders", &header, "").await.0, 401);
+        }
+        // La cookie antigua del portal no sirve en la tienda.
+        let old = format!("Cookie: session={}\r\n", good);
+        assert_eq!(call(&state, "GET", "/api/orders", &old, "").await.0, 401);
     }
 }

@@ -227,35 +227,14 @@ tabSec.addEventListener("click", () => {
 // ==========================================================================
 // AUTENTICACIÓN CORTEX API (JWT RS256 / PORTAL SSO + M2M CON X-Tenant-Id)
 // ==========================================================================
-const AUTH_TOKEN_STORAGE_KEY = "micelia_session_token";
-const TENANT_ID_STORAGE_KEY = "micelia_tenant_id";
 let currentAuthSession = null;
 
-function getStoredAuthToken() {
-    return (sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY) || "").trim();
-}
-
-function getStoredTenantId() {
-    return (sessionStorage.getItem(TENANT_ID_STORAGE_KEY) || "").trim();
-}
-
-function clearAuthSessionStorage() {
-    sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
-    sessionStorage.removeItem(TENANT_ID_STORAGE_KEY);
-    currentAuthSession = null;
-}
+// La sesión vive en una cookie HttpOnly; el navegador no guarda tokens.
+sessionStorage.removeItem("micelia_session_token");
+sessionStorage.removeItem("micelia_tenant_id");
 
 function buildOrdersAuthHeaders(extraHeaders = {}) {
-    const headers = { ...extraHeaders };
-    const token = getStoredAuthToken();
-    const tenantId = getStoredTenantId();
-    if (token) {
-        headers.Authorization = `Bearer ${token}`;
-    }
-    if (tenantId) {
-        headers["X-Tenant-Id"] = tenantId;
-    }
-    return headers;
+    return { ...extraHeaders };
 }
 
 function showAuthGate(errorMessage = "") {
@@ -277,8 +256,12 @@ function hideAuthGate() {
     if (modal) modal.style.display = "none";
 }
 
-function configureOrdersApiToken() {
-    showAuthGate();
+function loginErrorMessage(status) {
+    const login = new URLSearchParams(window.location.search).get("login");
+    if (login === "denied") return "Tu cuenta del portal no tiene acceso al panel de Micelia.";
+    if (login === "failed") return "No se pudo completar el ingreso. Intenta nuevamente.";
+    if (status === 503) return "El portal no responde. Intenta en unos minutos.";
+    return status === 403 ? "Organización no autorizada o inactiva." : "";
 }
 
 async function initAuthenticatedSession() {
@@ -298,7 +281,7 @@ async function initAuthenticatedSession() {
             if (statusText) statusText.textContent = "Cortex Auth Required";
             if (pulseDot) pulseDot.className = "pulse-dot";
             if (window.self === window.top) {
-                showAuthGate(res.status === 403 ? "Organización no autorizada o inactiva." : "");
+                showAuthGate(loginErrorMessage(res.status));
             }
             return false;
         }
@@ -352,13 +335,7 @@ function connectWebSocket() {
     }
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
     const baseWsUrl = location.host ? `${wsProto}//${location.host}/ws` : "ws://127.0.0.1:8080/ws";
-    const params = new URLSearchParams();
-    const token = getStoredAuthToken();
-    const tenantId = getStoredTenantId();
-    if (token) params.set("token", token);
-    if (tenantId) params.set("tenant_id", tenantId);
-    const queryStr = params.toString();
-    const wsUrl = queryStr ? `${baseWsUrl}?${queryStr}` : baseWsUrl;
+    const wsUrl = baseWsUrl;
     socket = new WebSocket(wsUrl);
 
     socket.onopen = () => {
@@ -613,42 +590,16 @@ updateStateUI();
 renderLogs();
 
 // Botón de configuración de token / sesión JWT
-const btnApiToken = document.getElementById("btn-api-token");
-if (btnApiToken) {
-    btnApiToken.addEventListener("click", configureOrdersApiToken);
-}
-
-const authGateForm = document.getElementById("auth-gate-form");
-if (authGateForm) {
-    authGateForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const tokenInput = document.getElementById("auth-gate-token");
-        const tenantInput = document.getElementById("auth-gate-tenant");
-        const tokenVal = tokenInput ? tokenInput.value.trim() : "";
-        const tenantVal = tenantInput ? tenantInput.value.trim() : "";
-        if (tokenVal) {
-            sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, tokenVal);
-        } else {
-            sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
-        }
-        if (tenantVal) {
-            sessionStorage.setItem(TENANT_ID_STORAGE_KEY, tenantVal);
-        } else {
-            sessionStorage.removeItem(TENANT_ID_STORAGE_KEY);
-        }
-        const ok = await initAuthenticatedSession();
-        if (!ok) {
-            showAuthGate("Token JWT/M2M inválido, expirado o sin organización autorizada.");
-        }
-    });
-}
-
 // Botón de cerrar sesión
 const btnLogout = document.getElementById("btn-logout");
 if (btnLogout) {
-    btnLogout.addEventListener("click", () => {
-        clearAuthSessionStorage();
+    btnLogout.addEventListener("click", async () => {
+        const res = await fetch("/api/auth/portal/logout", { method: "POST" }).catch(() => null);
+        currentAuthSession = null;
         if (socket) socket.close();
+        alert(res && res.ok
+            ? "Saliste de la tienda. Tu sesión del portal sigue abierta."
+            : "Se cerró en este navegador, pero el portal no confirmó la revocación.");
         window.location.href = "index.html";
     });
 }
@@ -676,7 +627,7 @@ function saveTasks(tasks) {
 function loadAndRenderTasks() {
     const tasks = getTasks();
     const userEmail = currentAuthSession && currentAuthSession.email ? currentAuthSession.email.toLowerCase() : "";
-    const isAdmin = currentAuthSession && (currentAuthSession.profile === "portal_admin" || currentAuthSession.profile === "employee" || userEmail === "maria.angelica@micelia.cl");
+    const isAdmin = currentAuthSession && (["portal_admin", "client", "employee", "technician"].includes(currentAuthSession.profile) || userEmail === "maria.angelica@micelia.cl");
 
     // 1. Mostrar/Ocultar paneles según privilegios
     const adminPanel = document.getElementById("admin-task-creation-panel");
