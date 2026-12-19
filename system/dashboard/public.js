@@ -10,7 +10,6 @@ let socket = null;
 // ==========================================================================
 // SESIÓN PORTAL (JWT RS256) Y TIENDA MULTI-TENANT PÚBLICA
 // ==========================================================================
-const AUTH_TOKEN_STORAGE_KEY = "micelia_session_token";
 
 function getStoreTenantId() {
     const params = new URLSearchParams(window.location.search);
@@ -18,23 +17,10 @@ function getStoreTenantId() {
     return /^[a-zA-Z0-9_-]{1,100}$/.test(raw) ? raw : "micelia";
 }
 
-function getStoredSessionToken() {
-    return (sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY) || "").trim();
-}
-
-function clearOrdersApiToken() {
-    sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
-}
+sessionStorage.removeItem("micelia_session_token");
 
 function buildOrdersAuthHeaders(extraHeaders = {}) {
-    const token = getStoredSessionToken();
-    if (!token) {
-        return { ...extraHeaders };
-    }
-    return {
-        ...extraHeaders,
-        Authorization: `Bearer ${token}`,
-    };
+    return { ...extraHeaders };
 }
 
 async function initPortalSession() {
@@ -55,7 +41,7 @@ async function initPortalSession() {
         currentUser = {
             name: session.email ? session.email.split("@")[0] : session.sub,
             email: session.email || session.sub,
-            role: session.profile === "portal_admin" || session.profile === "employee" || session.profile === "technician" ? "operator" : session.profile,
+            role: ["portal_admin", "client", "employee", "technician"].includes(session.profile) ? "operator" : session.profile,
             tenant_id: session.tenant_id,
         };
         updateUserUI();
@@ -479,10 +465,9 @@ function connectClientWebSocket() {
     if (!currentUser) {
         return;
     }
-    const token = getStoredSessionToken();
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
     const baseWsUrl = location.host ? `${wsProto}//${location.host}/ws` : "ws://127.0.0.1:8080/ws";
-    const wsUrl = token ? `${baseWsUrl}?token=${encodeURIComponent(token)}` : baseWsUrl;
+    const wsUrl = baseWsUrl;
     
     socket = new WebSocket(wsUrl);
 
@@ -524,7 +509,7 @@ function connectClientWebSocket() {
 function logoutUser() {
     currentUser = null;
     userOrders = [];
-    clearOrdersApiToken();
+    fetch("/api/auth/portal/logout", { method: "POST" }).catch(() => {});
     if (socket) socket.close();
 
     document.querySelectorAll("#login-nav-btn").forEach((el) => { el.style.display = "block"; });
@@ -553,7 +538,6 @@ async function loadUserOrders() {
             headers: buildOrdersAuthHeaders()
         });
         if (response.status === 401 || response.status === 403) {
-            clearOrdersApiToken();
             return;
         }
         if (!response.ok) {

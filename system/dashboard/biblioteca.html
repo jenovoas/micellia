@@ -22,7 +22,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 
     <!-- JS de la plataforma para sincronización de sesión y carrito -->
-    <script src="public.js?v=6" defer></script>
+    <script src="public.js?v=7" defer></script>
 
     <style>
         /* Variables específicas de la biblioteca en armonía con public.css?v=2 */
@@ -877,14 +877,10 @@
         let isEditorUser = false;
         (async function checkEditorSession() {
             try {
-                const token = (sessionStorage.getItem("micelia_session_token") || "").trim();
-                const res = await fetch("/api/auth/session", {
-                    credentials: "include",
-                    headers: token ? { Authorization: `Bearer ${token}` } : {},
-                });
+                const res = await fetch("/api/auth/session", { credentials: "include" });
                 if (res.ok) {
                     const session = await res.json();
-                    if (["portal_admin", "employee", "technician"].includes(session.profile)) {
+                    if (["portal_admin", "client", "employee", "technician"].includes(session.profile)) {
                         isEditorUser = true;
                         const bar = document.getElementById("editor-actions-bar");
                         if (bar) bar.style.display = "flex";

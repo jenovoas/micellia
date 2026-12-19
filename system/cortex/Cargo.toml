@@ -16,7 +16,9 @@ serde_json = "1.0"
 redis = { version = "0.24", features = ["tokio-comp"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 axum = { version = "0.7", features = ["ws"] }
-tower-http = { version = "0.5", features = ["cors", "fs"] }
+tower-http = { version = "0.5", features = ["fs"] }
 sha2 = "0.10"
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rand = "0.8"

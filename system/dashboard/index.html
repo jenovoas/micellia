@@ -646,15 +646,12 @@
             </button>
             <h2 style="font-family: var(--font-display); margin-bottom: 0.5rem;">Portal y Seguimiento</h2>
             <p style="color: var(--text-muted); font-size: 0.9rem; margin-bottom: 1.5rem;">
-                Operadores y clientes B2B acceden vía <strong>Portal PinguinoSeguro (JWT RS256)</strong>. Clientes finales pueden consultar su pedido con código y correo.
+                El personal de Micelia ingresa con su cuenta del portal. Para seguir un pedido no necesitas cuenta: usa tu código y correo.
             </p>
 
             <div style="display: flex; flex-direction: column; gap: 0.75rem; margin-bottom: 1.5rem;">
-                <a href="https://pinguinoseguro.cl/portal/login" class="btn btn-primary" style="text-align: center; text-decoration: none; padding: 0.75rem;">
-                    Iniciar sesión en Portal PinguinoSeguro
-                </a>
-                <a href="admin.html" class="btn btn-secondary" style="text-align: center; text-decoration: none; padding: 0.7rem;">
-                    Ir al Panel Operativo (Cortex)
+                <a href="/api/auth/portal/start" class="btn btn-primary" style="text-align: center; text-decoration: none; padding: 0.75rem;">
+                    Ingresar (personal)
                 </a>
             </div>
 
@@ -789,7 +786,7 @@
     </footer>
 
     <!-- Scripts de la Landing Page -->
-    <script src="public.js?v=6"></script>
+    <script src="public.js?v=7"></script>
 </body>
 
 </html>

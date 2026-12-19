@@ -8,7 +8,12 @@ use base64::Engine;
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 
+use crate::portal::SESSION_COOKIE;
+
 pub const DEFAULT_JWT_ISSUER: &str = "urn:pinguinoseguro:auth";
+/// Audiencia y tipo de los tokens que el portal emite solo para la tienda.
+pub const STORE_AUDIENCE: &str = "micelia-store";
+pub const STORE_TOKEN_TYPE: &str = "store-session";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtClaims {
@@ -29,6 +34,7 @@ pub struct JwtClaims {
     pub exp: usize,
     pub iat: Option<usize>,
     pub iss: Option<String>,
+    pub aud: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,21 +45,24 @@ pub struct AuthContext {
     pub role: String,
     pub profile: String,
     pub is_machine: bool,
+    /// Sesión de tienda que el portal puede revocar (ausente en M2M).
+    pub session_id: Option<String>,
 }
 
 /// Inquilino del portal cuyo personal gestiona los pedidos de la tienda.
 const STAFF_TENANT_ID: &str = "micelia";
 
 impl AuthContext {
-    /// Administración del portal, integración máquina-a-máquina o personal de
-    /// Micelia. El portal emite al personal con rol `client`; lo distingue el
-    /// claim firmado `profile` (rol de su membresía en el inquilino `tenantId`).
+    /// Administración del portal, integración máquina-a-máquina o membresía de
+    /// Micelia. El portal emite con rol `client` y distingue por el claim firmado
+    /// `profile`. `client` del inquilino `micelia` es su dueña: los compradores
+    /// no tienen cuenta en el portal.
     pub fn manages_orders(&self) -> bool {
         self.is_machine
             || self.role == "admin"
             || (self.role == "client"
                 && self.tenant_id == STAFF_TENANT_ID
-                && matches!(self.profile.as_str(), "employee" | "technician"))
+                && matches!(self.profile.as_str(), "client" | "employee" | "technician"))
     }
 
     pub fn can_see_order_of(&self, customer_email: &str) -> bool {
@@ -183,7 +192,6 @@ pub fn is_valid_tenant_id(tenant_id: &str) -> bool {
 
 #[derive(Debug, Deserialize)]
 struct WsQueryParams {
-    token: Option<String>,
     tenant_id: Option<String>,
 }
 
@@ -192,7 +200,7 @@ enum PresentedToken {
     ApiKey(String),
 }
 
-fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in cookie_header.split(';') {
         let trimmed = part.trim();
@@ -208,11 +216,7 @@ fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn extract_token(
-    headers: &HeaderMap,
-    uri: &Uri,
-    allow_query_token: bool,
-) -> Option<PresentedToken> {
+fn extract_token(headers: &HeaderMap) -> Option<PresentedToken> {
     if let Some(auth_val) = headers.get(header::AUTHORIZATION) {
         if let Ok(auth_str) = auth_val.to_str() {
             if auth_str.len() >= 7 && auth_str[..7].eq_ignore_ascii_case("bearer ") {
@@ -235,19 +239,8 @@ fn extract_token(
         return None;
     }
 
-    if let Some(session_cookie) = extract_cookie_value(headers, "session") {
+    if let Some(session_cookie) = extract_cookie_value(headers, SESSION_COOKIE) {
         return Some(PresentedToken::BearerOrCookie(session_cookie));
-    }
-
-    if allow_query_token {
-        if let Ok(Query(query)) = Query::<WsQueryParams>::try_from_uri(uri) {
-            if let Some(token) = query.token {
-                let trimmed = token.trim();
-                if !trimmed.is_empty() {
-                    return Some(PresentedToken::BearerOrCookie(trimmed.to_string()));
-                }
-            }
-        }
     }
 
     None
@@ -291,8 +284,9 @@ pub fn verify_rs256_jwt(
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_issuer(&[expected_issuer]);
     validation.validate_exp = true;
+    validation.set_audience(&[STORE_AUDIENCE]);
     validation.leeway = 5;
-    validation.set_required_spec_claims(&["exp", "sub"]);
+    validation.set_required_spec_claims(&["exp", "sub", "aud", "iss"]);
 
     let token_data = decode::<JwtClaims>(token, decoding_key, &validation)
         .map_err(|_| AuthError::unauthorized("invalid_token", "JWT RS256 inválido o expirado"))?;
@@ -305,10 +299,12 @@ pub fn verify_rs256_jwt(
         ));
     }
 
-    if claims.token_type.as_deref() != Some("session") {
+    if claims.token_type.as_deref() != Some(STORE_TOKEN_TYPE)
+        || claims.session_id.as_deref().is_none_or(str::is_empty)
+    {
         return Err(AuthError::unauthorized(
             "invalid_token_type",
-            "Se requiere un token de sesión activo",
+            "Se requiere una sesión de tienda",
         ));
     }
 
@@ -343,7 +339,7 @@ pub fn authenticate_request(
     uri: &Uri,
     allow_query: bool,
 ) -> Result<AuthContext, AuthError> {
-    let presented = extract_token(headers, uri, allow_query)
+    let presented = extract_token(headers)
         .ok_or_else(|| AuthError::unauthorized("unauthorized", "Credenciales requeridas"))?;
     let requested_tenant = extract_requested_tenant(headers, uri, allow_query);
 
@@ -369,7 +365,11 @@ pub fn authenticate_request(
             let tenant_id = match (claims.role.as_str(), claims.profile.as_deref()) {
                 ("admin", Some("portal_admin")) => {
                     match (
-                        claims.tenant_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        claims
+                            .tenant_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
                         requested_tenant.as_deref(),
                     ) {
                         (Some(claim_t), Some(req_t)) if claim_t != req_t => {
@@ -430,8 +430,9 @@ pub fn authenticate_request(
                 user_id: claims.sub,
                 email: claims.email,
                 role: claims.role,
-                profile: claims.profile.unwrap_or_else(|| "client".to_string()),
+                profile: claims.profile.unwrap_or_default(),
                 is_machine: false,
+                session_id: claims.session_id,
             })
         }
         PresentedToken::BearerOrCookie(token) | PresentedToken::ApiKey(token) => {
@@ -439,7 +440,10 @@ pub fn authenticate_request(
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| {
-                    AuthError::unauthorized("unauthorized", "Token de servicio inválido o no configurado")
+                    AuthError::unauthorized(
+                        "unauthorized",
+                        "Token de servicio inválido o no configurado",
+                    )
                 })?;
 
             if !constant_time_eq(expected.as_bytes(), token.as_bytes()) {
@@ -461,6 +465,7 @@ pub fn authenticate_request(
                 role: "service".to_string(),
                 profile: "service".to_string(),
                 is_machine: true,
+                session_id: None,
             })
         }
     }

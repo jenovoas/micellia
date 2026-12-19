@@ -51,6 +51,9 @@ services:
       JWT_ISSUER: ${JWT_ISSUER:-urn:pinguinoseguro:auth}
       DEFAULT_TENANT_ID: ${DEFAULT_TENANT_ID:-micelia}
       ORDERS_API_TOKEN: ${ORDERS_API_TOKEN:-}
+      PORTAL_STORE_URL: ${PORTAL_STORE_URL:-}
+      PORTAL_STORE_SECRET: ${PORTAL_STORE_SECRET:-}
+      STORE_PUBLIC_ORIGIN: ${STORE_PUBLIC_ORIGIN:-}
     depends_on:
       micelia-db:
         condition: service_healthy
