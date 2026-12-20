@@ -2623,3 +2623,26 @@ body.no-animations *::after {
     }
 }
 
+
+/* Accesos compactos y táctiles para navegación móvil */
+.mobile-menu-toggle { display: none; min-width: 44px; min-height: 44px; align-items: center; justify-content: center; border: 1px solid rgba(195,181,159,.45); border-radius: 10px; background: transparent; color: var(--accent-gold); }
+.nav-link { min-height: 44px; display: inline-flex; align-items: center; }
+.camino-card-mini { display: block; color: inherit; text-decoration: none; min-height: 44px; }
+.track-note { margin: 0 0 1rem; color: var(--text-muted); line-height: 1.5; }
+@media (max-width: 767px) {
+    .nav-container { position: relative; }
+    .mobile-menu-toggle { display: inline-flex; flex: 0 0 44px; }
+    .nav-links { display: none; position: absolute; z-index: 1000; top: 100%; left: 0; right: 0; padding: .75rem; flex-direction: column; align-items: stretch; gap: .25rem; background: var(--bg-dark-forest); border: 1px solid rgba(195,181,159,.3); border-radius: 0 0 12px 12px; max-height: calc(100vh - 80px); overflow-y: auto; }
+    .nav-links.open { display: flex; }
+    .nav-link { justify-content: flex-start; padding: .65rem .9rem; }
+    .portal-link { border-top: 1px solid rgba(195,181,159,.2); }
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+@media (max-width: 767px), (prefers-reduced-motion: reduce) {
+    #video-preloader { display: none !important; }
+}
+@media (max-width: 767px) {
+    .hero-nouveau { overflow-x: clip; }
+}

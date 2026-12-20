@@ -40,7 +40,7 @@
     ">
         <script>
             // Hide instantly to prevent flicker on subsequent loads
-            if (sessionStorage.getItem('introSeen') || window.location.hash) {
+            if (sessionStorage.getItem('introSeen') || window.location.hash || window.matchMedia('(max-width: 767px)').matches || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
                 document.getElementById('video-preloader').style.display = 'none';
             }
         </script>
@@ -63,7 +63,7 @@
                 object-fit: cover;
                 display: block;
             "></video>
-            
+
             <!-- Boton de Play Inicial para permitir Audio -->
             <button id="start-video-btn" style="
                 display: none;
@@ -83,7 +83,7 @@
                 transition: all 0.3s ease;
                 backdrop-filter: blur(10px);
                 z-index: 2;
-            " onmouseover="this.style.background='rgba(195, 181, 159, 0.4)'; this.style.transform='scale(1.05)'" 
+            " onmouseover="this.style.background='rgba(195, 181, 159, 0.4)'; this.style.transform='scale(1.05)'"
                onmouseout="this.style.background='rgba(195, 181, 159, 0.2)'; this.style.transform='scale(1)'">
                 <span class="material-symbols-outlined" style="font-size: 1.5rem;">play_circle</span>
                 Ver Intro
@@ -95,7 +95,7 @@
             background: transparent;
             color: #c3b59f;
             border: 1px solid rgba(195, 181, 159, 0.3);
-            padding: 12px 28px;
+            padding: 12px 28px; min-height: 44px;
             font-family: 'Outfit', sans-serif;
             font-size: 1rem;
             font-weight: 500;
@@ -107,7 +107,7 @@
             transition: all 0.3s ease;
             backdrop-filter: blur(10px);
             box-shadow: 0 4px 15px rgba(0,0,0,0.3);
-        " onmouseover="this.style.background='rgba(195, 181, 159, 0.1)'; this.style.borderColor='#c3b59f'; this.style.transform='translateY(-2px)'" 
+        " onmouseover="this.style.background='rgba(195, 181, 159, 0.1)'; this.style.borderColor='#c3b59f'; this.style.transform='translateY(-2px)'"
            onmouseout="this.style.background='transparent'; this.style.borderColor='rgba(195, 181, 159, 0.3)'; this.style.transform='translateY(0)'">
             Saltar
             <span class="material-symbols-outlined" style="font-size: 1.2rem; vertical-align: middle;">skip_next</span>
@@ -121,7 +121,7 @@
             const skipBtn = document.getElementById('skip-preloader');
             const startBtn = document.getElementById('start-video-btn');
 
-            if (sessionStorage.getItem('introSeen') || window.location.hash) {
+            if (sessionStorage.getItem('introSeen') || window.location.hash || window.matchMedia('(max-width: 767px)').matches || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
                 return;
             }
 
@@ -181,23 +181,20 @@
                     <span class="brand-subtitle">CULTIVO TÉCNICO DE HONGO OSTRA</span>
                 </div>
             </div>
-            <div class="nav-links">
+            <button class="mobile-menu-toggle" id="mobile-menu-toggle" type="button" aria-label="Abrir menú" aria-expanded="false" aria-controls="primary-navigation">
+                <span class="material-symbols-outlined" aria-hidden="true">menu</span>
+            </button>
+            <div class="nav-links" id="primary-navigation">
                 <a href="#inicio" class="nav-link active">Inicio</a>
                 <a href="biblioteca.html" class="nav-link">Biblioteca</a>
                 <a href="#camino-micelia" class="nav-link">Camino Micelia</a>
-                <a href="#tienda" class="nav-link">Productos</a>
+                <a href="#tienda" class="nav-link">Formatos y Experiencias</a>
                 <a href="#nosotros" class="nav-link">Nosotros</a>
-                <a href="#" class="nav-link" id="login-nav-btn">Iniciar Sesión</a>
-                <div class="profile-nav-container" id="profile-nav-container" style="display: none; cursor: pointer;">
-                    <span class="avatar-icon material-symbols-outlined"
-                        style="font-size: 1.5rem; vertical-align: middle; color: var(--accent-gold);">account_circle</span>
-                    <span class="profile-name" id="profile-name-text"
-                        style="font-size: 0.95rem; font-weight: 500; color: var(--accent-gold); margin-left: 0.25rem;">María
-                        G.</span>
-                </div>
+                <a href="#contacto" class="nav-link">Contacto</a>
+                <a href="/api/auth/portal/start" class="nav-link portal-link" aria-label="Portal personal Micelia">Portal personal Micelia</a>
             </div>
             <div style="display: flex; align-items: center; gap: 1rem;">
-                <span class="material-symbols-outlined" style="color: var(--accent-gold); cursor: pointer;" id="login-nav-btn">account_circle</span>
+
                 <button class="cart-btn" id="open-cart-btn">
                     <span class="material-symbols-outlined">shopping_cart</span>
                     <span class="cart-count">0</span>
@@ -212,10 +209,11 @@
             <span class="hero-nouveau-tagline">DESDE CURANILAHUE, PROVINCIA DE ARAUCO</span>
             <h1 class="hero-nouveau-title">Cultivamos bienestar de forma sostenible</h1>
             <p class="hero-nouveau-desc">Producimos hongo ostra de manera técnica y responsable, cuidando cada detalle del proceso para entregar un alimento saludable, nutritivo y local.</p>
-            
+
             <div class="hero-nouveau-actions">
                 <a href="biblioteca.html" class="btn-pill-dark">CONOCE NUESTRO HONGO</a>
                 <a href="#tienda" class="btn-pill-outline">IR A LA TIENDA</a>
+                <button type="button" class="btn-pill-outline" id="track-order-btn">SEGUIR PEDIDO</button>
             </div>
 
             <div class="hero-pillars-row">
@@ -441,11 +439,11 @@
             <div class="camino-media">
                 <img src="hongos_bosque_ecologia.png" alt="Sendero Bosque Camino Micelia">
             </div>
-            
+
             <div class="camino-info">
                 <h2>CAMINO MICELIA</h2>
                 <h4>APRENDER, COMPRENDER, TRANSFORMAR</h4>
-                <p>Creemos en la educación y en el poder de compartir conocimiento. Descubre nuestra revista digital gratuita sobre el fascinante mundo de los hongos y su impacto en la vida y el planeta.</p>
+                <p>Editorial estática de Micelia. Creemos en la educación y en el poder de compartir conocimiento. Descubre nuestra revista digital gratuita sobre el fascinante mundo de los hongos y su impacto en la vida y el planeta.</p>
                 <a href="biblioteca.html" class="btn-gold-pill">
                     LEER REVISTAS
                     <span class="material-symbols-outlined" style="font-size: 1.1rem;">arrow_forward</span>
@@ -453,23 +451,23 @@
             </div>
 
             <div class="camino-cards-row">
-                <div class="camino-card-mini" onclick="window.location.href='view_doc.html?file=docs/alim_tiene_proteinas.md&title=La%20Revoluci%C3%B3n%20de%20la%20Prote%C3%ADna%20F%C3%BAngica'">
+                <a class="camino-card-mini" href="view_doc.html?file=docs/alim_tiene_proteinas.md&title=La%20Revoluci%C3%B3n%20de%20la%20Prote%C3%ADna%20F%C3%BAngica">
                     <span class="num">N°1</span>
                     <img src="proteinas_fungicas.png" alt="Edición 1">
                     <h5>¿Por qué el hongo puede cambiar nuestra forma de alimentarnos?</h5>
-                </div>
+                </a>
 
-                <div class="camino-card-mini" onclick="window.location.href='view_doc.html?file=docs/cienc_economia_circular.md&title=Econom%C3%ADa%20Circular%20y%20Suelo%20Vivo'">
+                <a class="camino-card-mini" href="view_doc.html?file=docs/cienc_economia_circular.md&title=Econom%C3%ADa%20Circular%20y%20Suelo%20Vivo">
                     <span class="num">N°2</span>
                     <img src="economia_circular_hongos.png" alt="Edición 2">
                     <h5>Un alimento único: nutritivo, versátil y sostenible</h5>
-                </div>
+                </a>
 
-                <div class="camino-card-mini" onclick="window.location.href='view_doc.html?file=docs/alim_como_cocinarlo.md&title=Gu%C3%ADa%20y%20Secretos%20Gastron%C3%B3micos'">
+                <a class="camino-card-mini" href="view_doc.html?file=docs/alim_como_cocinarlo.md&title=Gu%C3%ADa%20y%20Secretos%20Gastron%C3%B3micos">
                     <span class="num">N°3</span>
                     <img src="cocinar_setas_sarten.png" alt="Edición 3">
                     <h5>Del cultivo a tu mesa: el viaje del hongo ostra</h5>
-                </div>
+                </a>
             </div>
         </div>
     </section>
@@ -543,8 +541,8 @@
         <div class="section-header">
             <span class="section-tag" style="color: var(--bg-dark-forest);">Cultivo Local</span>
             <h2 style="font-family: var(--font-serif); color: var(--text-dark);">Formatos y Experiencias</h2>
-            <p style="color: var(--text-muted-dark);">Cultivamos y cosechamos a mano el mismo día del despacho para resguardar la calidad natural de las setas. Elige la alternativa ideal para tu hogar o cocina.</p>
-            <p style="color: var(--text-muted-dark); margin-top: 0.75rem;">Repartimos <strong>miércoles y sábado</strong> en la Provincia de Arauco. Reparto <strong>gratis sobre $8.000</strong>; bajo ese monto, el costo se coordina.</p>
+            <p style="color: var(--text-muted-dark);">Catálogo referencial; precios, disponibilidad y entrega por confirmar con Micelia. Elige la alternativa que te interesa para solicitar un pedido.</p>
+
         </div>
 
         <div class="products-grid" id="products-grid">
@@ -574,18 +572,6 @@
     </aside>
     <div class="cart-backdrop" id="cart-backdrop"></div>
 
-    <!-- Modal de Lectura de Artículos (Biblioteca) -->
-    <div class="modal" id="article-modal">
-        <div class="modal-content article-modal-content">
-            <button class="close-modal-btn" onclick="closeArticleModal()">
-                <span class="material-symbols-outlined">close</span>
-            </button>
-            <div class="modal-body" id="article-content">
-                <!-- Contenido dinámico del artículo -->
-            </div>
-        </div>
-    </div>
-
     <!-- Modal de Checkout / Despacho -->
     <div class="modal" id="checkout-modal">
         <div class="modal-content checkout-modal-content">
@@ -593,7 +579,7 @@
                 <span class="material-symbols-outlined">close</span>
             </button>
             <h2>Datos de Despacho</h2>
-            <p>Repartimos <strong>miércoles y sábado</strong> en la Provincia de Arauco. Reparto <strong>gratis sobre $8.000</strong>; bajo ese monto, el costo se coordina.</p>
+
             <form id="checkout-form" class="checkout-form">
                 <div class="form-group">
                     <label for="checkout-name">Nombre Completo</label>
@@ -611,7 +597,7 @@
                     <label for="checkout-address">Dirección de Despacho</label>
                     <input type="text" id="checkout-address" required placeholder="Calle Prat 123, Curanilahue">
                 </div>
-                <p style="font-size: 0.85rem; color: var(--text-muted);">El pedido queda pendiente de pago y con la entrega por coordinar. En este sitio no se cobra nada.</p>
+                <p style="font-size: 0.85rem; color: var(--text-muted);">Sin pago online: tu pedido queda pendiente de confirmación de precio, disponibilidad y entrega por Micelia.</p>
                 <p id="checkout-error" role="alert" style="display: none; color: #f87171; font-size: 0.9rem;"></p>
                 <div class="checkout-actions">
                     <button type="submit" class="btn btn-primary" id="submit-order-btn">Registrar pedido</button>
@@ -638,28 +624,11 @@
         </div>
     </div>
 
-    <!-- Modal Acceso Portal y Seguimiento Público de Pedido -->
-    <div class="modal" id="login-modal">
+    <div class="modal" id="tracking-modal" aria-labelledby="tracking-title">
         <div class="modal-content login-modal-content" style="max-width: 470px;">
-            <button class="close-modal-btn" onclick="closeLoginModal()">
-                <span class="material-symbols-outlined">close</span>
-            </button>
-            <h2 style="font-family: var(--font-display); margin-bottom: 0.5rem;">Portal y Seguimiento</h2>
-            <p style="color: var(--text-muted); font-size: 0.9rem; margin-bottom: 1.5rem;">
-                El personal de Micelia ingresa con su cuenta del portal. Para seguir un pedido no necesitas cuenta: usa tu código y correo.
-            </p>
-
-            <div style="display: flex; flex-direction: column; gap: 0.75rem; margin-bottom: 1.5rem;">
-                <a href="/api/auth/portal/start" class="btn btn-primary" style="text-align: center; text-decoration: none; padding: 0.75rem;">
-                    Ingresar (personal)
-                </a>
-            </div>
-
-            <div class="login-separator"
-                style="text-align: center; border-bottom: 1px solid rgba(255,255,255,0.08); line-height: 0.1em; margin: 1.75rem 0; color: var(--text-muted); font-size: 0.8rem;">
-                <span style="background: var(--bg-sidebar); padding: 0 10px;">SEGUIMIENTO DE PEDIDO PÚBLICO</span>
-            </div>
-
+            <button class="close-modal-btn" type="button" aria-label="Cerrar seguimiento" onclick="closeTrackingModal()"><span class="material-symbols-outlined" aria-hidden="true">close</span></button>
+            <h2 id="tracking-title">Seguimiento de pedido</h2>
+            <p class="track-note">Consulta por número de pedido y correo (sin cuenta). Esta consulta no crea una cuenta.</p>
             <form id="public-track-form" class="login-form">
                 <div class="form-group">
                     <label for="track-order-id">Número de Pedido (#)</label>
@@ -670,58 +639,10 @@
                     <input type="email" id="track-order-email" required placeholder="cliente@ejemplo.com">
                 </div>
                 <div class="login-actions" style="margin-top: 1.25rem;">
-                    <button type="submit" class="btn btn-secondary" style="width: 100%;">Consultar Estado TruthSync</button>
+                    <button type="submit" class="btn btn-secondary" style="width: 100%;">Consultar estado</button>
                 </div>
                 <div id="track-order-result" style="display: none; margin-top: 1rem; padding: 0.85rem; border-radius: 10px; background: rgba(0,0,0,0.25); border: 1px solid rgba(195,181,159,0.25); font-size: 0.85rem;"></div>
             </form>
-        </div>
-    </div>
-
-    <!-- Modal Mi Perfil / Seguimiento / ML -->
-    <div class="modal" id="profile-modal">
-        <div class="modal-content profile-modal-content" style="max-width: 700px;">
-            <button class="close-modal-btn" onclick="closeProfileModal()">
-                <span class="material-symbols-outlined">close</span>
-            </button>
-
-            <div class="profile-header-main"
-                style="display: flex; align-items: center; gap: 1.5rem; padding-bottom: 2rem; border-bottom: 1px solid rgba(255,255,255,0.05); margin-bottom: 2rem; position: relative;">
-                <span class="material-symbols-outlined"
-                    style="font-size: 4rem; color: var(--accent-gold);">account_circle</span>
-                <div style="flex-grow: 1;">
-                    <h2 id="profile-user-name"
-                        style="font-family: var(--font-display); font-size: 1.6rem; font-weight: 700;">María González
-                    </h2>
-                    <p id="profile-user-email" style="color: var(--text-muted); font-size: 0.95rem;">maria@ejemplo.com
-                    </p>
-                </div>
-                <button class="btn btn-secondary" onclick="logoutUser()"
-                    style="padding: 0.5rem 1rem; font-size: 0.9rem;">Cerrar Sesión</button>
-            </div>
-
-            <!-- Sección de Recomendaciones de Hábitos y Contenido Personalizado -->
-            <div class="profile-habits-section" id="profile-habits-container"
-                style="background: rgba(255,255,255,0.01); border: 1px solid rgba(255,255,255,0.05); border-radius: 16px; padding: 2rem; margin-bottom: 2.5rem; display: none;">
-                <h3 style="font-family: var(--font-display); font-size: 1.2rem; margin-bottom: 0.5rem; color: var(--accent-gold);">
-                    Recomendaciones para tu Perfil de Consumo
-                </h3>
-                <p id="habit-profile-badge" style="display: inline-block; font-size: 0.8rem; font-weight: 600; color: #fff; background: var(--accent-green-dark); padding: 0.35rem 0.75rem; border-radius: 12px; margin-bottom: 1rem; border: 1px solid rgba(255,255,255,0.1);">
-                    Cargando Hábitos...
-                </p>
-                <div id="habit-personalized-content" style="color: var(--text-muted); font-size: 0.95rem; line-height: 1.6;">
-                    <!-- Recomendaciones personalizadas y links a docs -->
-                </div>
-            </div>
-
-            <!-- Sección Seguimiento de Pedidos -->
-            <div class="profile-orders-section">
-                <h3 style="font-family: var(--font-display); font-size: 1.2rem; margin-bottom: 1.5rem;">Tus Pedidos y
-                    Seguimiento</h3>
-                <div id="profile-orders-list" style="display: flex; flex-direction: column; gap: 1.5rem;">
-                    <p style="color: var(--text-muted); font-size: 0.95rem; text-align: center; margin: 2rem 0;">Aún no
-                        has realizado ningún pedido.</p>
-                </div>
-            </div>
         </div>
     </div>
 
