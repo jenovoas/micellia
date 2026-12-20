@@ -23,7 +23,7 @@
 
 <body>
     <!-- Video Preloader / Splash Screen -->
-    <div id="video-preloader" style="
+    <div id="video-preloader" role="region" aria-label="Introducción audiovisual" style="
         position: fixed;
         top: 0;
         left: 0;
@@ -169,8 +169,6 @@
     </style>
 
     <!-- Contenedor del Fondo 3D Mycelium Network -->
-    <div id="canvas-container" style="position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none; opacity: 0.45;"></div>
-
     <!-- Navbar Superior Corporativo Nouveau -->
     <nav class="navbar">
         <div class="nav-container">
@@ -203,6 +201,9 @@
         </div>
     </nav>
 
+    <main id="main-content">
+    <div id="canvas-container" aria-hidden="true" style="position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none; opacity: 0.45;"></div>
+
     <!-- Sección Inicio / Héroe Nouveau (nuevo_css.jpeg) -->
     <section id="inicio" class="hero-nouveau">
         <div class="hero-nouveau-content">
@@ -220,21 +221,21 @@
                 <a href="view_doc.html?file=docs/economia_circular.md&title=Econom%C3%ADa+Circular" class="pillar-item" style="text-decoration: none; color: inherit;">
                     <span class="material-symbols-outlined pillar-icon">eco</span>
                     <div class="pillar-info">
-                        <h4>SOSTENIBLE</h4>
+                        <p class="pillar-heading">SOSTENIBLE</p>
                         <p>Usamos recursos locales y procesos de bajo impacto.</p>
                     </div>
                 </a>
                 <a href="view_doc.html?file=docs/compendio_nutricional.md&title=Compendio+Nutricional" class="pillar-item" style="text-decoration: none; color: inherit;">
                     <span class="material-symbols-outlined pillar-icon">favorite</span>
                     <div class="pillar-info">
-                        <h4>SALUDABLE</h4>
+                        <p class="pillar-heading">SALUDABLE</p>
                         <p>Alimento natural, nutritivo y lleno de beneficios.</p>
                     </div>
                 </a>
                 <a href="https://maps.google.com/?q=Curanilahue+Chile" target="_blank" rel="noopener" class="pillar-item" style="text-decoration: none; color: inherit;">
                     <span class="material-symbols-outlined pillar-icon">groups</span>
                     <div class="pillar-info">
-                        <h4>LOCAL</h4>
+                        <p class="pillar-heading">LOCAL</p>
                         <p>Desde Curanilahue para nuestra comunidad y el mundo.</p>
                     </div>
                 </a>
@@ -264,7 +265,7 @@
         </div>
     </div>
 
-    <!-- Sección Estilos de Vida / Perfiles de Cliente -->
+    <!-- Sección de beneficios por estilo de vida -->
     <section id="estilos-vida" class="lifestyle-section" style="max-width: 1200px; margin: 0 auto; padding: 6rem 2rem;">
         <div class="section-header" style="text-align: center; margin-bottom: 3.5rem;">
             <span class="section-tag"
@@ -442,7 +443,7 @@
 
             <div class="camino-info">
                 <h2>CAMINO MICELIA</h2>
-                <h4>APRENDER, COMPRENDER, TRANSFORMAR</h4>
+                <h3>APRENDER, COMPRENDER, TRANSFORMAR</h3>
                 <p>Editorial estática de Micelia. Creemos en la educación y en el poder de compartir conocimiento. Descubre nuestra revista digital gratuita sobre el fascinante mundo de los hongos y su impacto en la vida y el planeta.</p>
                 <a href="biblioteca.html" class="btn-gold-pill">
                     LEER REVISTAS
@@ -454,19 +455,19 @@
                 <a class="camino-card-mini" href="view_doc.html?file=docs/alim_tiene_proteinas.md&title=La%20Revoluci%C3%B3n%20de%20la%20Prote%C3%ADna%20F%C3%BAngica">
                     <span class="num">N°1</span>
                     <img src="proteinas_fungicas.png" alt="Edición 1">
-                    <h5>¿Por qué el hongo puede cambiar nuestra forma de alimentarnos?</h5>
+                    <h3>¿Por qué el hongo puede cambiar nuestra forma de alimentarnos?</h3>
                 </a>
 
                 <a class="camino-card-mini" href="view_doc.html?file=docs/cienc_economia_circular.md&title=Econom%C3%ADa%20Circular%20y%20Suelo%20Vivo">
                     <span class="num">N°2</span>
                     <img src="economia_circular_hongos.png" alt="Edición 2">
-                    <h5>Un alimento único: nutritivo, versátil y sostenible</h5>
+                    <h3>Un alimento único: nutritivo, versátil y sostenible</h3>
                 </a>
 
                 <a class="camino-card-mini" href="view_doc.html?file=docs/alim_como_cocinarlo.md&title=Gu%C3%ADa%20y%20Secretos%20Gastron%C3%B3micos">
                     <span class="num">N°3</span>
                     <img src="cocinar_setas_sarten.png" alt="Edición 3">
-                    <h5>Del cultivo a tu mesa: el viaje del hongo ostra</h5>
+                    <h3>Del cultivo a tu mesa: el viaje del hongo ostra</h3>
                 </a>
             </div>
         </div>
@@ -486,7 +487,7 @@
                     <span class="material-symbols-outlined">grass</span>
                 </div>
                 <span class="material-symbols-outlined proceso-arrow">east</span>
-                <h4>SUSTRATO LOCAL</h4>
+                <h3>SUSTRATO LOCAL</h3>
                 <p>Utilizamos paja de trigo de productores de la zona.</p>
             </a>
 
@@ -495,7 +496,7 @@
                     <span class="material-symbols-outlined">water_drop</span>
                 </div>
                 <span class="material-symbols-outlined proceso-arrow">east</span>
-                <h4>PREPARACIÓN</h4>
+                <h3>PREPARACIÓN</h3>
                 <p>Tratamiento alcalino natural para un sustrato limpio.</p>
             </a>
 
@@ -504,7 +505,7 @@
                     <span class="material-symbols-outlined">science</span>
                 </div>
                 <span class="material-symbols-outlined proceso-arrow">east</span>
-                <h4>INOCULACIÓN</h4>
+                <h3>INOCULACIÓN</h3>
                 <p>Incorporamos micelio en condiciones controladas.</p>
             </a>
 
@@ -513,7 +514,7 @@
                     <span class="material-symbols-outlined">inventory_2</span>
                 </div>
                 <span class="material-symbols-outlined proceso-arrow">east</span>
-                <h4>INCUBACIÓN</h4>
+                <h3>INCUBACIÓN</h3>
                 <p>El micelio coloniza el sustrato en ambiente oscuro.</p>
             </a>
 
@@ -522,7 +523,7 @@
                     <span class="material-symbols-outlined">nature</span>
                 </div>
                 <span class="material-symbols-outlined proceso-arrow">east</span>
-                <h4>FRUCTIFICACIÓN</h4>
+                <h3>FRUCTIFICACIÓN</h3>
                 <p>Controlamos clima y humedad para obtener calidad.</p>
             </a>
 
@@ -530,7 +531,7 @@
                 <div class="proceso-step-icon">
                     <span class="material-symbols-outlined">shopping_basket</span>
                 </div>
-                <h4>COSECHA</h4>
+                <h3>COSECHA</h3>
                 <p>Hongos frescos, listos para tu mesa.</p>
             </a>
         </div>
@@ -625,11 +626,11 @@
     </div>
 
     <div class="modal" id="tracking-modal" aria-labelledby="tracking-title">
-        <div class="modal-content login-modal-content" style="max-width: 470px;">
+        <div class="modal-content tracking-modal-content" style="max-width: 470px;">
             <button class="close-modal-btn" type="button" aria-label="Cerrar seguimiento" onclick="closeTrackingModal()"><span class="material-symbols-outlined" aria-hidden="true">close</span></button>
             <h2 id="tracking-title">Seguimiento de pedido</h2>
             <p class="track-note">Consulta por número de pedido y correo (sin cuenta). Esta consulta no crea una cuenta.</p>
-            <form id="public-track-form" class="login-form">
+            <form id="public-track-form" class="tracking-form">
                 <div class="form-group">
                     <label for="track-order-id">Número de Pedido (#)</label>
                     <input type="number" id="track-order-id" min="1" required placeholder="Ej: 1">
@@ -638,7 +639,7 @@
                     <label for="track-order-email">Correo del Pedido</label>
                     <input type="email" id="track-order-email" required placeholder="cliente@ejemplo.com">
                 </div>
-                <div class="login-actions" style="margin-top: 1.25rem;">
+                <div class="tracking-actions" style="margin-top: 1.25rem;">
                     <button type="submit" class="btn btn-secondary" style="width: 100%;">Consultar estado</button>
                 </div>
                 <div id="track-order-result" style="display: none; margin-top: 1rem; padding: 0.85rem; border-radius: 10px; background: rgba(0,0,0,0.25); border: 1px solid rgba(195,181,159,0.25); font-size: 0.85rem;"></div>
@@ -663,7 +664,7 @@
             <a href="view_doc.html?file=docs/compendio_nutricional.md&title=Compendio+Nutricional" class="feature-pill-item" style="text-decoration: none; color: inherit;">
                 <div class="feature-pill-icon"><span class="material-symbols-outlined">nature</span></div>
                 <div class="feature-pill-info">
-                    <h5>ALTO EN NUTRIENTES</h5>
+                    <h3>ALTO EN NUTRIENTES</h3>
                     <p>Rico en proteínas, vitaminas y minerales esenciales.</p>
                 </div>
             </a>
@@ -671,7 +672,7 @@
             <a href="view_doc.html?file=docs/receta_risotto.md&title=Risotto+Cremoso" class="feature-pill-item" style="text-decoration: none; color: inherit;">
                 <div class="feature-pill-icon"><span class="material-symbols-outlined">local_fire_department</span></div>
                 <div class="feature-pill-info">
-                    <h5>BAJO EN CALORÍAS</h5>
+                    <h3>BAJO EN CALORÍAS</h3>
                     <p>Ideal para una alimentación saludable y equilibrada.</p>
                 </div>
             </a>
@@ -679,7 +680,7 @@
             <a href="view_doc.html?file=docs/compendio_nutricional.md&title=Compendio+Nutricional" class="feature-pill-item" style="text-decoration: none; color: inherit;">
                 <div class="feature-pill-icon"><span class="material-symbols-outlined">shield</span></div>
                 <div class="feature-pill-info">
-                    <h5>FORTALECE TU SISTEMA INMUNE</h5>
+                    <h3>FORTALECE TU SISTEMA INMUNE</h3>
                     <p>Contiene betaglucanos que apoyan tus defensas.</p>
                 </div>
             </a>
@@ -687,13 +688,15 @@
             <a href="view_doc.html?file=docs/alim_como_cocinarlo.md&title=Gu%C3%ADa+y+Secretos+Gastron%C3%B3micos" class="feature-pill-item" style="text-decoration: none; color: inherit;">
                 <div class="feature-pill-icon"><span class="material-symbols-outlined">sentiment_very_satisfied</span></div>
                 <div class="feature-pill-info">
-                    <h5>APOYA TU BIENESTAR</h5>
+                    <h3>APOYA TU BIENESTAR</h3>
                     <p>Ayuda a reducir el estrés y mejorar el estado de ánimo.</p>
                 </div>
             </a>
         </div>
 
     </section>
+
+    </main>
 
     <!-- Footer Nouveau Bar -->
     <footer class="footer-nouveau-bar">

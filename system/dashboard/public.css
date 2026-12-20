@@ -135,7 +135,7 @@ img {
 }
 
 .nav-link {
-    color: rgba(245, 243, 239, 0.75);
+    color: #d2d8d0;
     text-decoration: none;
     font-weight: 500;
     font-size: 0.85rem;
@@ -152,7 +152,7 @@ img {
 }
 
 .nav-link.active {
-    color: var(--bg-dark-forest);
+    color: #111a13;
     background: var(--accent-gold);
 }
 
@@ -1185,7 +1185,7 @@ section {
 
 .slide-badge {
     background: rgba(195, 181, 159, 0.15);
-    color: #8f7c65;
+    color: #514432;
     padding: 0.35rem 0.85rem;
     border-radius: 20px;
     font-size: 0.75rem;
@@ -1470,7 +1470,7 @@ body.light-theme {
     --bg-sidebar: rgba(245, 243, 239, 0.95);
     --text-primary: #121c15;
     --text-muted: #5e6660;
-    --accent-gold: #8f7c65;
+    --accent-gold: #6f5e4b;
     --accent-gold-hover: #73624e;
     --accent-green: #e6edd9;
     --accent-green-light: #203d2a;
@@ -2105,7 +2105,7 @@ body.no-animations *::after {
     font-size: 1.6rem;
 }
 
-.pillar-info h4 {
+.pillar-info .pillar-heading {
     font-family: var(--font-sans);
     font-size: 0.75rem;
     font-weight: 700;
@@ -2243,11 +2243,11 @@ body.no-animations *::after {
     margin-bottom: 0.25rem;
 }
 
-.camino-info h4 {
+.camino-info h3 {
     font-family: var(--font-sans);
     font-size: 0.75rem;
     letter-spacing: 2px;
-    color: var(--accent-gold);
+    color: #e0d5c2;
     text-transform: uppercase;
     margin-bottom: 1rem;
 }
@@ -2255,7 +2255,7 @@ body.no-animations *::after {
 .camino-info p {
     font-size: 0.9rem;
     line-height: 1.6;
-    color: var(--text-muted-light);
+    color: #c8d0c6;
     margin-bottom: 1.5rem;
 }
 
@@ -2305,7 +2305,7 @@ body.no-animations *::after {
 .camino-card-mini .num {
     font-size: 0.7rem;
     font-weight: 700;
-    color: var(--accent-gold);
+    color: #e0d5c2;
     letter-spacing: 1px;
     margin-bottom: 0.3rem;
 }
@@ -2318,7 +2318,7 @@ body.no-animations *::after {
     margin-bottom: 0.5rem;
 }
 
-.camino-card-mini h5 {
+.camino-card-mini h3 {
     font-family: var(--font-serif);
     font-size: 0.95rem;
     color: #f5f1ea;
@@ -2463,7 +2463,7 @@ body.no-animations *::after {
     flex-shrink: 0;
 }
 
-.feature-pill-info h5 {
+.feature-pill-info h3 {
     font-family: var(--font-sans);
     font-size: 0.75rem;
     font-weight: 700;
@@ -2475,7 +2475,7 @@ body.no-animations *::after {
 
 .feature-pill-info p {
     font-size: 0.78rem;
-    color: var(--text-muted-light);
+    color: #c8d0c6;
     line-height: 1.35;
 }
 
@@ -2560,7 +2560,7 @@ body.no-animations *::after {
     align-items: center;
     border-top: 1px solid rgba(27, 46, 33, 0.1);
     font-size: 0.8rem;
-    color: var(--text-muted-dark);
+    color: #455247;
     font-family: var(--font-sans);
 }
 
@@ -2628,7 +2628,7 @@ body.no-animations *::after {
 .mobile-menu-toggle { display: none; min-width: 44px; min-height: 44px; align-items: center; justify-content: center; border: 1px solid rgba(195,181,159,.45); border-radius: 10px; background: transparent; color: var(--accent-gold); }
 .nav-link { min-height: 44px; display: inline-flex; align-items: center; }
 .camino-card-mini { display: block; color: inherit; text-decoration: none; min-height: 44px; }
-.track-note { margin: 0 0 1rem; color: var(--text-muted); line-height: 1.5; }
+.track-note { margin: 0 0 1rem; color: #455247; line-height: 1.5; }
 @media (max-width: 1100px) {
     .nav-container { position: relative; }
     .mobile-menu-toggle { display: inline-flex; flex: 0 0 44px; }
@@ -2662,3 +2662,11 @@ body.no-animations *::after {
     .hero-pillars-row > * { min-width: 0; }
     .hero-nouveau-media img { max-width: 100%; }
 }
+
+/* WCAG AA text contrast adjustments */
+input::placeholder { color: #626a63; opacity: 1; }
+
+.product-badge { color: #f5f1ea; }
+.product-badge.B2B { color: #111a13; }
+.camino-card-mini h3 { color: #f5f1ea; }
+.feature-pill-info h3 { color: #f5f1ea; }

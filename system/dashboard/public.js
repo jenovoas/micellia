@@ -49,7 +49,7 @@ function renderProducts() {
     const grid = document.getElementById("products-grid");
     if (!grid) return;
     grid.innerHTML = catalog.map(p => {
-        const badgeStyle = p.variant === "rosada" ? ` style="background: rgba(220, 80, 120, 0.15); color: #ff6b8b; border-color: rgba(220, 80, 120, 0.3);"` : "";
+        const badgeStyle = p.variant === "rosada" ? ` style="background: rgba(220, 80, 120, 0.15); color: #84243d; border-color: rgba(220, 80, 120, 0.3);"` : "";
         const b2b = p.variant === "b2b" ? " B2B" : "";
         return `
             <div class="product-card${b2b}">
@@ -789,12 +789,21 @@ function initAccessibilityUI() {
     // Crear Burbuja de Accesibilidad (Esquina Inferior Izquierda)
     const bubble = document.createElement("div");
     bubble.id = "a11y-widget-bubble";
+    bubble.setAttribute("role", "button");
+    bubble.setAttribute("tabindex", "0");
+    bubble.setAttribute("aria-label", "Abrir opciones de accesibilidad");
     bubble.style.cssText = "position: fixed; bottom: 2rem; left: 2rem; width: 60px; height: 60px; background: #2b4c7e; color: white; border-radius: 50%; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.4); z-index: 999; transition: transform 0.3s ease;";
     bubble.innerHTML = `<span class="material-symbols-outlined" style="font-size: 2.1rem; color: white; display: flex; align-items: center; justify-content: center;">accessibility_new</span>`;
     
     bubble.addEventListener("mouseenter", () => bubble.style.transform = 'scale(1.06)');
     bubble.addEventListener("mouseleave", () => bubble.style.transform = 'scale(1)');
     bubble.addEventListener("click", toggleAccessibilityPanel);
+    bubble.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            toggleAccessibilityPanel();
+        }
+    });
 
     // Crear Panel de Accesibilidad
     const panel = document.createElement("div");
@@ -852,8 +861,10 @@ function initAccessibilityUI() {
         </div>
     `;
 
-    document.body.appendChild(bubble);
-    document.body.appendChild(panel);
+    const main = document.getElementById("main-content");
+    if (!main) return;
+    main.appendChild(bubble);
+    main.appendChild(panel);
 
     // Cargar preferencias del usuario y detectar preferencias del navegador/sistema
     applySavedA11ySettings();
