@@ -308,7 +308,7 @@ function renderCart() {
         html += `
             <div class="cart-item">
                 <div class="cart-item-details">
-                    <h4>${item.name}</h4>
+                    <h3>${item.name}</h3>
                     <p>$${(item.price * item.quantity).toLocaleString("es-CL")} CLP</p>
                 </div>
                 <div class="cart-item-actions">
@@ -402,10 +402,10 @@ function switchLifestyle(id) {
                 </div>
                 
                 <div style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.04); border-radius: 12px; padding: 1.5rem; display: flex; flex-direction: column; gap: 0.5rem;">
-                    <h4 style="color: var(--accent-gold); font-size: 0.95rem; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; display: flex; align-items: center; gap: 0.5rem; margin: 0;">
+                    <h3 style="color: var(--accent-gold); font-size: 0.95rem; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; display: flex; align-items: center; gap: 0.5rem; margin: 0;">
                         <span class="material-symbols-outlined" style="font-size: 1.2rem;">tips_and_updates</span>
                         Consejo de Preparación / Cuidado
-                    </h4>
+                    </h3>
                     <p style="color: var(--text-muted); font-size: 0.95rem; line-height: 1.6; margin: 0;">${data.tip}</p>
                 </div>
                 

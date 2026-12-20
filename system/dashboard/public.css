@@ -156,6 +156,10 @@ img {
     background: var(--accent-gold);
 }
 
+body.light-theme .nav-link.active {
+    color: #f5f3ef !important;
+}
+
 .nav-btn-admin {
     padding: 0.3rem 0.8rem;
     border: 1px solid var(--accent-gold);
@@ -726,7 +730,7 @@ section {
     border-bottom: 1px solid rgba(255, 255, 255, 0.03);
 }
 
-.cart-item-details h4 {
+.cart-item-details h3 {
     font-family: var(--font-display);
     font-size: 1rem;
     margin-bottom: 0.25rem;
@@ -1123,6 +1127,20 @@ section {
     border: 1px solid rgba(27, 46, 33, 0.08);
     box-shadow: 0 10px 25px rgba(0, 0, 0, 0.04);
     animation: fadeIn 0.5s ease;
+}
+
+#lifestyle-content-card {
+    background: #0f2018 !important;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
+body.light-theme #lifestyle-content-card {
+    background: #f8f5f0 !important;
+}
+
+body:not(.light-theme) #lifestyle-content-card > div:last-child p {
+    color: #c8d0c6 !important;
 }
 
 @keyframes fadeIn {
@@ -2195,7 +2213,7 @@ body.no-animations *::after {
     font-weight: 700;
     letter-spacing: 2px;
     text-transform: uppercase;
-    color: var(--accent-gold);
+    color: #e0d5c2;
 }
 
 .camino-nav-arrows {
@@ -2243,7 +2261,7 @@ body.no-animations *::after {
     margin-bottom: 0.25rem;
 }
 
-.camino-info h3 {
+.camino-info .camino-kicker {
     font-family: var(--font-sans);
     font-size: 0.75rem;
     letter-spacing: 2px;
@@ -2263,8 +2281,8 @@ body.no-animations *::after {
     display: inline-flex;
     align-items: center;
     gap: 0.5rem;
-    background: var(--accent-gold);
-    color: var(--bg-dark-forest);
+    background: #c3b59f;
+    color: #111a13;
     padding: 0.7rem 1.5rem;
     border-radius: 30px;
     font-family: var(--font-sans);
@@ -2277,7 +2295,8 @@ body.no-animations *::after {
 }
 
 .btn-gold-pill:hover {
-    background: var(--accent-gold-hover);
+    background: #d6c9b4;
+    color: #111a13;
     transform: translateX(3px);
 }
 
