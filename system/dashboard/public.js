@@ -3,9 +3,6 @@
 // State global del Carrito y Usuario
 let cart = [];
 let catalog = []; // Productos y precios publicados por /api/store/catalog
-let currentUser = null;
-let userOrders = []; // Órdenes del usuario logueado
-let socket = null;
 
 // ==========================================================================
 // SESIÓN PORTAL (JWT RS256) Y TIENDA MULTI-TENANT PÚBLICA
@@ -15,40 +12,6 @@ function getStoreTenantId() {
     const params = new URLSearchParams(window.location.search);
     const raw = (params.get("tenant_id") || params.get("tenant") || "micelia").trim();
     return /^[a-zA-Z0-9_-]{1,100}$/.test(raw) ? raw : "micelia";
-}
-
-sessionStorage.removeItem("micelia_session_token");
-
-function buildOrdersAuthHeaders(extraHeaders = {}) {
-    return { ...extraHeaders };
-}
-
-async function initPortalSession() {
-    // Limpiar credenciales simuladas heredadas en localStorage
-    localStorage.removeItem("micelia_users");
-    localStorage.removeItem("micelia_current_user");
-
-    try {
-        const res = await fetch("/api/auth/session", {
-            credentials: "include",
-            headers: buildOrdersAuthHeaders(),
-        });
-        if (!res.ok) {
-            currentUser = null;
-            return;
-        }
-        const session = await res.json();
-        currentUser = {
-            name: session.email ? session.email.split("@")[0] : session.sub,
-            email: session.email || session.sub,
-            role: ["portal_admin", "client", "employee", "technician"].includes(session.profile) ? "operator" : session.profile,
-            tenant_id: session.tenant_id,
-        };
-        updateUserUI();
-        loadUserOrders();
-    } catch (_) {
-        currentUser = null;
-    }
 }
 
 function escapeHtml(value) {
@@ -78,11 +41,15 @@ async function loadCatalog() {
     }
 }
 
+function customerFacingCopy(value) {
+    return String(value ?? "").split(/(?<=[.!?])\s+/).filter(sentence => !/(garantizad[oa]|mismo día|en vivo|repartimos|reparto gratis)/i.test(sentence)).join(" ");
+}
+
 function renderProducts() {
     const grid = document.getElementById("products-grid");
     if (!grid) return;
     grid.innerHTML = catalog.map(p => {
-        const badgeStyle = p.variant === "rosada" ? ` style="background: rgba(220, 80, 120, 0.15); color: #ff6b8b; border-color: rgba(220, 80, 120, 0.3);"` : "";
+        const badgeStyle = p.variant === "rosada" ? ` style="background: rgba(220, 80, 120, 0.15); color: #84243d; border-color: rgba(220, 80, 120, 0.3);"` : "";
         const b2b = p.variant === "b2b" ? " B2B" : "";
         return `
             <div class="product-card${b2b}">
@@ -91,95 +58,15 @@ function renderProducts() {
                     <img src="${escapeHtml(p.image)}" alt="${escapeHtml(p.alt)}">
                 </div>
                 <h3>${escapeHtml(p.title)}</h3>
-                <p style="font-size: 0.85rem; color: var(--bg-dark-forest); font-weight: 600; margin-bottom: 0.5rem; font-family: var(--font-display);">${escapeHtml(p.highlight)}</p>
+                <p style="font-size: 0.85rem; color: var(--bg-dark-forest); font-weight: 600; margin-bottom: 0.5rem; font-family: var(--font-display);">${escapeHtml(customerFacingCopy(p.highlight))}</p>
                 <p class="price">${formatClp(p.price)}${p.unit ? ` <small>/${escapeHtml(p.unit)}</small>` : ""}</p>
-                <p class="desc">${escapeHtml(p.description)}</p>
+                <p class="desc">${escapeHtml(customerFacingCopy(p.description))}</p>
                 <button class="btn ${p.variant === "b2b" ? "btn-secondary" : "btn-primary"} add-to-cart-btn" data-id="${escapeHtml(p.id)}">${escapeHtml(p.button)}</button>
             </div>
         `;
     }).join("");
 }
 
-// Base de Datos de Artículos (Camino Micelia)
-const PUBLIC_ARTICLES = {
-    1: {
-        title: "¿Qué es realmente el hongo ostra?",
-        tag: "Fundamentos Micológicos",
-        image: "oyster_mushrooms.png",
-        content: `
-            <p>El hongo ostra (<strong>Pleurotus ostreatus</strong>) es un organismo fascinante que pertenece al reino Fungi. A diferencia de las plantas, no produce clorofila ni realiza fotosíntesis. Su ciclo de vida es saprófito: obtiene su energía y nutrientes descomponiendo materia orgánica muerta, principalmente madera o restos agrícolas.</p>
-            <h2>Estructura y Anatomía</h2>
-            <p>Lo que consumimos habitualmente es el "cuerpo fructífero", el equivalente a la manzana en un manzano. El organismo real es el <strong>micelio</strong>, una red invisible de filamentos microscópicos llamadas hifas que colonizan el sustrato.</p>
-            <p>El hongo ostra se caracteriza por su forma de concha u ostra, con un pie o tallo lateral corto y láminas que descienden por él. Su color varía desde tonos grises cenizos hasta cremas según las condiciones de temperatura y luminosidad.</p>
-            <h2>Ecología y Resiliencia</h2>
-            <p>Es una de las especies de hongos más vigorosas para cultivar, ya que su micelio es sumamente agresivo y coloniza los sustratos rápidamente, compitiendo de forma efectiva contra mohos y bacterias oportunistas.</p>
-        `
-    },
-    2: {
-        title: "¿Por qué cada vez más personas lo incorporan a su alimentación?",
-        tag: "Compendio Nutricional",
-        image: "raw_mushrooms.png",
-        content: `
-            <p>Ante la necesidad de transicionar hacia dietas más saludables y de menor impacto ecológico, el hongo ostra emerge como un superalimento proteico. En base seca, su contenido de proteína oscila entre el <strong>15% y el 30%</strong>, incorporando todos los aminoácidos esenciales requeridos por el cuerpo humano.</p>
-            <h2>Nutrición y Salud Cardiovascular</h2>
-            <p>Las setas ostra son naturalmente bajas en sodio y grasas saturadas, y no contienen colesterol. Contienen lovastatina natural, un compuesto clínicamente validado para regular los niveles de colesterol en la sangre.</p>
-            <h2>Beta-glucanos y Sistema Inmune</h2>
-            <p>Son ricos en polisacáridos complejos llamados <strong>beta-glucanos</strong>. Estas moléculas actúan como inmunomoduladores, estimulando la actividad de los macrófagos y las células asesinas naturales (NK) del sistema inmunitario. También aportan vitaminas del complejo B (B1, B2, B5, B9) y minerales esenciales como fósforo, potasio, hierro y zinc.</p>
-        `
-    },
-    3: {
-        title: "Cinco errores comunes al cocinar hongo ostra por primera vez",
-        tag: "Guía Gastronómica",
-        image: "steak.png",
-        content: `
-            <p>El hongo ostra destaca por su textura firme, carnosa y un sutil perfil de sabor umami. Sin embargo, su preparación culinaria difiere de otros vegetales. Evita estos errores para garantizar un resultado perfecto:</p>
-            <h2>1. Lavarlos bajo el grifo de agua</h2>
-            <p>Las setas actúan como esponjas físicas. Si las sumerges en agua, la absorberán por completo, y al cocinarlas se ablandarán y quedarán gomosas en lugar de dorarse. Límpialas únicamente con un paño húmedo o pincel de cocina si tienen restos de sustrato.</p>
-            <h2>2. Cortarlos con cuchillo fino</h2>
-            <p>El hongo ostra posee fibras longitudinales. Es mucho mejor desmenuzarlos a mano en tiras siguiendo el sentido natural de sus láminas. Esto preserva la textura carnosa similar al pollo deshilachado.</p>
-            <h2>3. Usar una sartén fría o baja temperatura</h2>
-            <p>Para lograr la caramelización y textura crujiente de los bordes, necesitas sellar a fuego alto. Agrega las setas cuando la sartén esté muy caliente con un poco de aceite de oliva o mantequilla.</p>
-            <h2>4. Moverlos constantemente</h2>
-            <p>Coloca las tiras en la sartén y déjalas dorar sin tocarlas durante 2-3 minutos. Voltéalas una sola vez. Si las revuelves constantemente, liberarán agua y terminarán cocinándose al vapor.</p>
-            <h2>5. Salar al principio</h2>
-            <p>La sal extrae el agua celular por ósmosis. Agrega la sal y especias únicamente al final de la cocción, justo antes de retirar del fuego.</p>
-        `
-    },
-    4: {
-        title: "¿Cómo se produce un hongo sin fertilizantes químicos?",
-        tag: "Bioseguridad Limpia",
-        image: "substrate_bags.png",
-        content: `
-            <p>En la agricultura convencional, la dependencia de agroquímicos es severa. El cultivo de setas, en cambio, es un proceso biológico puro que prescinde por completo de pesticidas y fertilizantes sintéticos.</p>
-            <h2>Digestión Enzimática vs Fertilización</h2>
-            <p>Los hongos no absorben fertilizantes. Se alimentan fragmentando la celulosa y lignina del sustrato mediante un cóctel de enzimas naturales (lacasas y peroxidasas). La nutrición viene directamente de la materia orgánica del sustrato.</p>
-            <h2>La Inmersión Alcalina</h2>
-            <p>Para asegurar que solo el micelio del hongo crezca y no otros mohos competidores, el sustrato se desinfecta. En lugar de quemar gas para generar vapor, sumergimos la paja en agua fría con cal hidratada (<strong>Ca(OH)2</strong>) al 1% durante 16 horas.</p>
-            <p>El pH sube bruscamente a 12, eliminando esporas competidoras de forma iónica. Al escurrir el sustrato y exponerlo al aire, la cal reacciona con el CO2 atmosférico, transformándose en carbonato de calcio inocuo y devolviendo el pH a un rango neutro de 7-8 ideal para el micelio.</p>
-        `
-    },
-    5: {
-        title: "¿Qué residuos agrícolas pueden transformarse en alimento?",
-        tag: "Economía Circular",
-        image: "circular_economy.png",
-        content: `
-            <p>La Provincia de Arauco desecha anualmente miles de toneladas de subproductos forestales y agrícolas que comúnmente se queman en los campos, provocando contaminación. Micelia valoriza estos recursos.</p>
-            <h2>Sustratos Aptos</h2>
-            <p>El hongo ostra puede cultivarse en una variedad extraordinaria de residuos de alto contenido de carbono:</p>
-            <ul>
-                <li><strong>Paja de Trigo y Avena</strong>: El sustrato principal, aporta excelente porosidad y estructura física.</li>
-                <li><strong>Virutas y Aserrines de Maderas Blandas</strong>: Procedentres de aserraderos locales (evitando pinos con alto contenido de resinas inhibidoras).</li>
-                <li><strong>Borra de Café</strong>: Un residuo urbano rico en nitrógeno que potencia el crecimiento y calibre de las setas.</li>
-            </ul>
-            <h2>Retorno a la Tierra</h2>
-            <p>Una vez finalizadas las cosechas, el sustrato remanente (llamado "sustrato gastado de setas" o SMS) está parcialmente digerido por el hongo y enriquecido con proteína micelial. Esto lo convierte en un excelente abono orgánico recuperador de suelos o en alimento nutritivo para ganado, cerrando un ciclo de residuo cero.</p>
-        `
-    }
-};
-
-// ==========================================================================
-// INICIALIZACIÓN
-// ==========================================================================
 document.addEventListener("DOMContentLoaded", () => {
     // Inicializar Fondo 3D Mycelium
     initMycelium3D();
@@ -209,6 +96,19 @@ document.addEventListener("DOMContentLoaded", () => {
     window.addEventListener("scroll", updateActiveNav, { passive: true });
     updateActiveNav();
 
+    const menuToggle = document.getElementById("mobile-menu-toggle");
+    const primaryNavigation = document.getElementById("primary-navigation");
+    const setMenuOpen = (open) => {
+        if (!menuToggle || !primaryNavigation) return;
+        menuToggle.setAttribute("aria-expanded", String(open));
+        menuToggle.setAttribute("aria-label", open ? "Cerrar menú" : "Abrir menú");
+        primaryNavigation.classList.toggle("open", open);
+    };
+    menuToggle?.addEventListener("click", () => setMenuOpen(menuToggle.getAttribute("aria-expanded") !== "true"));
+    primaryNavigation?.querySelectorAll("a").forEach(link => link.addEventListener("click", () => setMenuOpen(false)));
+    document.addEventListener("keydown", event => { if (event.key === "Escape") setMenuOpen(false); });
+    document.getElementById("track-order-btn")?.addEventListener("click", () => document.getElementById("tracking-modal")?.classList.add("open"));
+
     // Referencias DOM
     const openCartBtn = document.getElementById("open-cart-btn");
     const closeCartBtn = document.getElementById("close-cart-btn");
@@ -219,36 +119,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const checkoutModal = document.getElementById("checkout-modal");
     const checkoutForm = document.getElementById("checkout-form");
     
-    const loginNavBtn = document.getElementById("login-nav-btn");
-    const profileNavContainer = document.getElementById("profile-nav-container");
-    const loginForm = document.getElementById("login-form");
-
-    // Verificar sesión real en Cortex (/api/auth/session) sin usar localStorage
-    initPortalSession();
-
-    // Eventos de Navegación
-    document.querySelectorAll("#login-nav-btn").forEach((btn) => {
-        btn.addEventListener("click", (e) => {
-            e.preventDefault();
-            const modal = document.getElementById("login-modal");
-            if (modal) modal.classList.add("open");
-            else window.location.href = "index.html#acceso";
-        });
-    });
-
-    if (profileNavContainer) {
-        profileNavContainer.addEventListener("click", () => {
-            if (currentUser && currentUser.role === "operator") {
-                window.location.href = "admin.html";
-            } else {
-                openProfileModal();
-            }
-        });
-    }
-
-    if (window.location.hash === "#acceso") {
-        document.getElementById("login-modal")?.classList.add("open");
-    }
 
     // Abrir / Cerrar Carrito
     if (openCartBtn) {
@@ -317,9 +187,6 @@ document.addEventListener("DOMContentLoaded", () => {
                 cart = [];
                 renderCart();
 
-                if (currentUser) {
-                    await loadUserOrders();
-                }
             } catch (err) {
                 console.error("Error al enviar pedido a Cortex:", err);
                 errorBox.textContent = "No pudimos confirmar el registro de tu pedido. Tu carrito se conserva; inténtalo nuevamente.";
@@ -334,13 +201,6 @@ document.addEventListener("DOMContentLoaded", () => {
     if (checkoutBtn) {
         checkoutBtn.addEventListener("click", () => {
             closeCart();
-            // Si hay usuario logueado, pre-llenar formulario
-            if (currentUser) {
-                const nameInput = document.getElementById("checkout-name");
-                const emailInput = document.getElementById("checkout-email");
-                if (nameInput) nameInput.value = currentUser.name;
-                if (emailInput) emailInput.value = currentUser.email;
-            }
             if (checkoutModal) checkoutModal.classList.add("open");
         });
     }
@@ -369,7 +229,7 @@ document.addEventListener("DOMContentLoaded", () => {
                     <div><strong>Pedido #${order.id}</strong> (${escapeHtml(order.tenant_id)})</div>
                     <div>Estado: <strong style="color: var(--accent-gold);">${escapeHtml(order.status)}</strong></div>
                     <div>Detalle: ${escapeHtml(order.items)}</div>
-                    <div style="font-family: monospace; font-size: 0.75rem; word-break: break-all; margin-top: 0.4rem;">Firma: ${order.signature}</div>
+                    <div style="font-family: monospace; font-size: 0.75rem; word-break: break-all; margin-top: 0.4rem;">Firma: ${escapeHtml(order.signature)}</div>
                 `;
             } catch (_) {
                 resultBox.innerHTML = `<span style="color:#f87171;">Error consultando estado del pedido.</span>`;
@@ -377,337 +237,14 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-    // Conectar WebSocket para recibir actualizaciones de despacho en tiempo real
-    connectClientWebSocket();
-
     // Inicializar pestaña por defecto de estilos de vida si existe la sección
     if (document.getElementById("lifestyle-content-card")) {
         switchLifestyle('deportistas');
     }
 });
 
-// ==========================================================================
-// RECOMENDACIONES SEGÚN LOS PEDIDOS DEL USUARIO
-// ==========================================================================
-function renderHabits() {
-    const container = document.getElementById("profile-habits-container");
-    if (!currentUser || !container) return;
-
-    const myOrders = userOrders.filter(o => o.customer_email.toLowerCase() === currentUser.email.toLowerCase());
-    if (myOrders.length === 0) {
-        container.style.display = "none";
-        return;
-    }
-
-    // Determinar hábito / perfil de consumo y personalizar contenido
-    let kitCount = 0;
-    let freshCount = 0;
-    let horecaCount = 0;
-
-    myOrders.forEach(order => {
-        const desc = order.items.toLowerCase();
-        if (desc.includes("kit")) kitCount++;
-        if (desc.includes("fresco") || desc.includes("500g") || desc.includes("1kg")) freshCount++;
-        if (desc.includes("horeca")) horecaCount++;
-    });
-
-    const habitsContainer = document.getElementById("profile-habits-container");
-    const habitBadge = document.getElementById("habit-profile-badge");
-    const habitContent = document.getElementById("habit-personalized-content");
-
-    if (habitsContainer && habitBadge && habitContent) {
-        habitsContainer.style.display = "block";
-        
-        if (horecaCount > 0) {
-            habitBadge.textContent = "Socio Gastronómico HORECA";
-            habitBadge.style.background = "#c3b59f";
-            habitBadge.style.color = "#000";
-            habitContent.innerHTML = `
-                <p>Como socio gastronómico HORECA, tu flujo constante de setas ostra frescas es ideal para cocinas comerciales. Te recomendamos revisar el dossier de almacenamiento a granel y conservación de calidad:</p>
-                <ul style="margin-top: 0.5rem; padding-left: 1.2rem; display: flex; flex-direction: column; gap: 0.5rem;">
-                    <li>📖 <a href="view_doc.html?file=docs/compendio_nutricional.md&title=Compendio%20Nutricional%20y%20Conservaci%C3%B3n" style="color: var(--accent-gold); text-decoration: underline;">Compendio Nutricional y Conservación</a></li>
-                    <li>♻️ <a href="view_doc.html?file=docs/economia_circular.md&title=Econom%C3%ADa%20Circular%20y%20Aprovechamiento%20de%20Mermas" style="color: var(--accent-gold); text-decoration: underline;">Economía Circular y Aprovechamiento de Mermas</a></li>
-                </ul>
-            `;
-        } else if (kitCount >= freshCount && kitCount > 0) {
-            habitBadge.textContent = "Cultivador Educativo / Hobbista";
-            habitBadge.style.background = "#5aa469";
-            habitBadge.style.color = "#fff";
-            habitContent.innerHTML = `
-                <p>¡Hola, cultivador! Vemos que prefieres nuestros Kits de Autocultivo. Para mejorar tu tasa de fructificación y el cuidado de tu micelio, te sugerimos leer las siguientes guías técnicas:</p>
-                <ul style="margin-top: 0.5rem; padding-left: 1.2rem; display: flex; flex-direction: column; gap: 0.5rem;">
-                    <li>🍄 <a href="view_doc.html?file=docs/guia_autocultivo.md&title=Gu%C3%ADa%20de%20Autocultivo%20Paso%20a%20Paso" style="color: var(--accent-gold); text-decoration: underline;">Guía de Autocultivo Paso a Paso</a></li>
-                    <li>🔬 <a href="view_doc.html?file=docs/biologia_hongo_ostra.md&title=Biolog%C3%ADa%20y%20Fisiolog%C3%ADa%20del%20Hongo%20Ostra" style="color: var(--accent-gold); text-decoration: underline;">Biología y Fisiología del Hongo Ostra</a></li>
-                </ul>
-            `;
-        } else if (freshCount > 0) {
-            habitBadge.textContent = "Gourmet Saludable / Cocinero";
-            habitBadge.style.background = "#8e7f6e";
-            habitBadge.style.color = "#fff";
-            habitContent.innerHTML = `
-                <p>Vemos que eres un entusiasta de las setas ostra frescas en la cocina. Para potenciar tus platos y aprovechar al máximo su textura y sabor, te sugerimos explorar estas recetas de autor de nuestro chef:</p>
-                <ul style="margin-top: 0.5rem; padding-left: 1.2rem; display: flex; flex-direction: column; gap: 0.5rem; list-style: none;">
-                    <li>🥘 <a href="view_doc.html?file=docs/receta_risotto.md&title=Risotto%20Cremoso%20de%20Setas%20Ostra" style="color: var(--accent-gold); text-decoration: underline;">Risotto Cremoso de Setas Ostra</a></li>
-                    <li>🥗 <a href="view_doc.html?file=docs/receta_ceviche.md&title=Ceviche%20Vegano%20Fiel%20de%20Setas" style="color: var(--accent-gold); text-decoration: underline;">Ceviche Vegano Fiel de Setas</a></li>
-                    <li>🌮 <a href="view_doc.html?file=docs/receta_tacos.md&title=Tacos%20R%C3%BAsticos%20de%20Setas%20Salteadas" style="color: var(--accent-gold); text-decoration: underline;">Tacos Rústicos de Setas Salteadas</a></li>
-                </ul>
-            `;
-        } else {
-            habitsContainer.style.display = "none";
-        }
-    }
-}
-
-// ==========================================================================
-// CONEXIÓN WEBSOCKET Y SEGUIMIENTO EN TIEMPO REAL
-// ==========================================================================
-function connectClientWebSocket() {
-    if (!currentUser) {
-        return;
-    }
-    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-    const baseWsUrl = location.host ? `${wsProto}//${location.host}/ws` : "ws://127.0.0.1:8080/ws";
-    const wsUrl = baseWsUrl;
-    
-    socket = new WebSocket(wsUrl);
-
-    socket.onmessage = (event) => {
-        try {
-            const data = JSON.parse(event.data);
-            
-            // Si el WebSocket notifica un cambio de estado en una orden
-            if (data.type === "order_status_update") {
-                console.log(`WebSocket: Actualización de pedido #${data.order_id} recibida: ${data.new_status}`);
-                // Buscar orden local y actualizar
-                const order = userOrders.find(o => o.id === data.order_id);
-                if (order) {
-                    order.status = data.new_status;
-                    order.signature = data.signature;
-                    // Re-renderizar si el perfil está abierto
-                    if (document.getElementById("profile-modal").classList.contains("open")) {
-                        renderProfileOrders();
-                    }
-                }
-            } else if (data.type === "order") {
-                // Alerta de nueva orden de este usuario (completado por el endpoint POST)
-                if (currentUser && data.customer_name.toLowerCase().includes(currentUser.name.toLowerCase())) {
-                    loadUserOrders();
-                }
-            }
-        } catch (e) {
-            console.error("Error procesando mensaje WebSocket en cliente:", e);
-        }
-    };
-
-    socket.onclose = () => {
-        if (currentUser) {
-            setTimeout(connectClientWebSocket, 5000);
-        }
-    };
-}
-
-function logoutUser() {
-    currentUser = null;
-    userOrders = [];
-    fetch("/api/auth/portal/logout", { method: "POST" }).catch(() => {});
-    if (socket) socket.close();
-
-    document.querySelectorAll("#login-nav-btn").forEach((el) => { el.style.display = "block"; });
-    const profileCont = document.getElementById("profile-nav-container");
-    if (profileCont) profileCont.style.display = "none";
-
-    closeProfileModal();
-}
-
-function updateUserUI() {
-    if (!currentUser) return;
-    document.querySelectorAll("#login-nav-btn").forEach((el) => { el.style.display = "none"; });
-    const profileCont = document.getElementById("profile-nav-container");
-    if (profileCont) profileCont.style.display = "flex";
-
-    const shortName = currentUser.name.split(" ")[0];
-    const nameEl = document.getElementById("profile-name-text");
-    if (nameEl) nameEl.textContent = shortName;
-}
-
-async function loadUserOrders() {
-    if (!currentUser) return;
-    try {
-        const response = await fetch("/api/orders", {
-            credentials: "include",
-            headers: buildOrdersAuthHeaders()
-        });
-        if (response.status === 401 || response.status === 403) {
-            return;
-        }
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`);
-        }
-        const allOrders = await response.json();
-        if (!socket || socket.readyState === WebSocket.CLOSED) {
-            connectClientWebSocket();
-        }
-        // Filtrar solo las del cliente autenticado
-        userOrders = allOrders.filter(o => o.customer_email.toLowerCase() === currentUser.email.toLowerCase());
-        
-        const profileModal = document.getElementById("profile-modal");
-        if (profileModal && profileModal.classList.contains("open")) {
-            renderProfileOrders();
-            renderHabits();
-        }
-    } catch (e) {
-        console.error("Error al cargar pedidos del usuario:", e);
-    }
-}
-
-function renderProfileOrders() {
-    const list = document.getElementById("profile-orders-list");
-    if (userOrders.length === 0) {
-        list.innerHTML = `<p style="color: var(--text-muted); font-size: 0.95rem; text-align: center; margin: 2rem 0;">Aún no has realizado ningún pedido.</p>`;
-        return;
-    }
-
-    let html = "";
-    userOrders.forEach(order => {
-        // Calcular porcentaje de barra según el estado
-        let progressPercent = 0;
-        let step1 = "", step2 = "", step3 = "", step4 = "";
-
-        const status = order.status || "Pendiente de pago";
-
-        if (status === "Procesando") {
-            progressPercent = 5;
-            step1 = "active";
-        } else if (status === "Cosechando") {
-            progressPercent = 33;
-            step1 = "active";
-            step2 = "active";
-        } else if (status === "En Reparto") {
-            progressPercent = 66;
-            step1 = "active";
-            step2 = "active";
-            step3 = "active";
-        } else if (status === "Entregado") {
-            progressPercent = 100;
-            step1 = "active";
-            step2 = "active";
-            step3 = "active";
-            step4 = "active";
-        }
-
-        html += `
-            <div class="profile-order-card" style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05); border-radius: 12px; padding: 1.5rem; display: flex; flex-direction: column; gap: 1.25rem;">
-                <div style="display: flex; justify-content: space-between; font-size: 0.9rem; color: var(--text-muted);">
-                    <span>Pedido #${order.id} • ${new Date(order.timestamp).toLocaleDateString('es-CL')}</span>
-                    <span style="color: var(--accent-gold); font-weight: 600;">$${order.total_amount.toLocaleString("es-CL")} CLP</span>
-                </div>
-                <div style="font-weight: 500; font-size: 0.95rem;">${escapeHtml(order.items.split(" (Despacho:")[0])}</div>
-                <div style="font-size: 0.85rem;">Estado: <strong style="color: var(--accent-gold);">${escapeHtml(order.status)}</strong></div>
-                
-                <!-- Línea de seguimiento / Timeline -->
-                <div class="delivery-timeline-container" style="position: relative; margin-top: 1rem; padding-bottom: 0.5rem;">
-                    <div style="height: 4px; background: rgba(255,255,255,0.08); border-radius: 2px; position: absolute; top: 15px; left: 20px; right: 20px; z-index: 1;">
-                        <div style="height: 100%; width: ${progressPercent}%; background: var(--accent-gold); border-radius: 2px; transition: width 0.6s ease;"></div>
-                    </div>
-                    
-                    <div style="display: flex; justify-content: space-between; position: relative; z-index: 2;">
-                        <div class="timeline-step ${step1}" style="text-align: center; font-size: 0.75rem; color: var(--text-muted);">
-                            <span class="material-symbols-outlined" style="font-size: 1.4rem; padding: 6px; border-radius: 50%; background: #0c120e; border: 2px solid rgba(255,255,255,0.1); display: block; margin: 0 auto 0.5rem auto; width: 34px; height: 34px;">payments</span>
-                            <span>Procesado</span>
-                        </div>
-                        <div class="timeline-step ${step2}" style="text-align: center; font-size: 0.75rem; color: var(--text-muted);">
-                            <span class="material-symbols-outlined" style="font-size: 1.4rem; padding: 6px; border-radius: 50%; background: #0c120e; border: 2px solid rgba(255,255,255,0.1); display: block; margin: 0 auto 0.5rem auto; width: 34px; height: 34px;">agriculture</span>
-                            <span>Cosechando</span>
-                        </div>
-                        <div class="timeline-step ${step3}" style="text-align: center; font-size: 0.75rem; color: var(--text-muted);">
-                            <span class="material-symbols-outlined" style="font-size: 1.4rem; padding: 6px; border-radius: 50%; background: #0c120e; border: 2px solid rgba(255,255,255,0.1); display: block; margin: 0 auto 0.5rem auto; width: 34px; height: 34px;">local_shipping</span>
-                            <span>En Reparto</span>
-                        </div>
-                        <div class="timeline-step ${step4}" style="text-align: center; font-size: 0.75rem; color: var(--text-muted);">
-                            <span class="material-symbols-outlined" style="font-size: 1.4rem; padding: 6px; border-radius: 50%; background: #0c120e; border: 2px solid rgba(255,255,255,0.1); display: block; margin: 0 auto 0.5rem auto; width: 34px; height: 34px;">check_circle</span>
-                            <span>Entregado</span>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Firma inmutable -->
-                <div style="font-size: 0.75rem; background: rgba(0,0,0,0.2); border: 1px solid rgba(255,255,255,0.03); border-radius: 6px; padding: 0.5rem; color: var(--text-muted); font-family: monospace; word-break: break-all; margin-top: 0.5rem;">
-                    <span style="color: var(--accent-gold);">TruthSync Signature:</span> ${order.signature}
-                </div>
-            </div>
-        `;
-    });
-
-    list.innerHTML = html;
-    
-    // Inyectar clase active en CSS dinámico
-    const styleElem = document.createElement("style");
-    styleElem.innerHTML = `
-        .timeline-step.active span {
-            color: #0c120e !important;
-            background: var(--accent-gold) !important;
-            border-color: var(--accent-gold) !important;
-            box-shadow: 0 0 10px var(--accent-gold-glow);
-        }
-        .timeline-step.active span + span, .timeline-step.active span ~ span {
-            color: var(--accent-gold) !important;
-            font-weight: 600;
-        }
-    `;
-    document.head.appendChild(styleElem);
-}
-
-// ==========================================================================
-// CONTROL DE MODALES EN PORTAL
-// ==========================================================================
-
-function openProfileModal() {
-    const modal = document.getElementById("profile-modal");
-    if (!modal) {
-        window.location.href = "index.html";
-        return;
-    }
-    modal.classList.add("open");
-    
-    // Cargar datos
-    document.getElementById("profile-user-name").textContent = currentUser.name;
-    document.getElementById("profile-user-email").textContent = currentUser.email;
-    
-    renderProfileOrders();
-    renderHabits();
-}
-
-function closeProfileModal() {
-    const profileModal = document.getElementById("profile-modal");
-    if (profileModal) profileModal.classList.remove("open");
-}
-
-function closeLoginModal() {
-    const loginModal = document.getElementById("login-modal");
-    if (loginModal) loginModal.classList.remove("open");
-}
-
-function openArticleModal(id) {
-    const article = PUBLIC_ARTICLES[id];
-    if (!article) return;
-    
-    const container = document.getElementById("article-content");
-    container.innerHTML = `
-        <div class="article-content-body">
-            <div class="article-modal-image-wrapper" style="width: 100%; height: 280px; overflow: hidden; border-radius: 16px; margin-bottom: 1.5rem;">
-                <img src="${article.image}" style="width: 100%; height: 100%; object-fit: cover;" alt="${article.title}">
-            </div>
-            <span class="metadata">${article.tag} • Camino del Micelio</span>
-            <h1>${article.title}</h1>
-            ${article.content}
-        </div>
-    `;
-    
-    document.getElementById("article-modal").classList.add("open");
-}
-
-function closeArticleModal() {
-    document.getElementById("article-modal").classList.remove("open");
+function closeTrackingModal() {
+    document.getElementById("tracking-modal")?.classList.remove("open");
 }
 
 function closeCheckoutModal() {
@@ -771,7 +308,7 @@ function renderCart() {
         html += `
             <div class="cart-item">
                 <div class="cart-item-details">
-                    <h4>${item.name}</h4>
+                    <h3>${item.name}</h3>
                     <p>$${(item.price * item.quantity).toLocaleString("es-CL")} CLP</p>
                 </div>
                 <div class="cart-item-actions">
@@ -865,10 +402,10 @@ function switchLifestyle(id) {
                 </div>
                 
                 <div style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.04); border-radius: 12px; padding: 1.5rem; display: flex; flex-direction: column; gap: 0.5rem;">
-                    <h4 style="color: var(--accent-gold); font-size: 0.95rem; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; display: flex; align-items: center; gap: 0.5rem; margin: 0;">
+                    <h3 style="color: var(--accent-gold); font-size: 0.95rem; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; display: flex; align-items: center; gap: 0.5rem; margin: 0;">
                         <span class="material-symbols-outlined" style="font-size: 1.2rem;">tips_and_updates</span>
                         Consejo de Preparación / Cuidado
-                    </h4>
+                    </h3>
                     <p style="color: var(--text-muted); font-size: 0.95rem; line-height: 1.6; margin: 0;">${data.tip}</p>
                 </div>
                 
@@ -1252,12 +789,21 @@ function initAccessibilityUI() {
     // Crear Burbuja de Accesibilidad (Esquina Inferior Izquierda)
     const bubble = document.createElement("div");
     bubble.id = "a11y-widget-bubble";
+    bubble.setAttribute("role", "button");
+    bubble.setAttribute("tabindex", "0");
+    bubble.setAttribute("aria-label", "Abrir opciones de accesibilidad");
     bubble.style.cssText = "position: fixed; bottom: 2rem; left: 2rem; width: 60px; height: 60px; background: #2b4c7e; color: white; border-radius: 50%; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.4); z-index: 999; transition: transform 0.3s ease;";
     bubble.innerHTML = `<span class="material-symbols-outlined" style="font-size: 2.1rem; color: white; display: flex; align-items: center; justify-content: center;">accessibility_new</span>`;
     
     bubble.addEventListener("mouseenter", () => bubble.style.transform = 'scale(1.06)');
     bubble.addEventListener("mouseleave", () => bubble.style.transform = 'scale(1)');
     bubble.addEventListener("click", toggleAccessibilityPanel);
+    bubble.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            toggleAccessibilityPanel();
+        }
+    });
 
     // Crear Panel de Accesibilidad
     const panel = document.createElement("div");
@@ -1315,8 +861,10 @@ function initAccessibilityUI() {
         </div>
     `;
 
-    document.body.appendChild(bubble);
-    document.body.appendChild(panel);
+    const main = document.getElementById("main-content");
+    if (!main) return;
+    main.appendChild(bubble);
+    main.appendChild(panel);
 
     // Cargar preferencias del usuario y detectar preferencias del navegador/sistema
     applySavedA11ySettings();
