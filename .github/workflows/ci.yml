@@ -42,3 +42,6 @@ jobs:
 
       - name: build-seo
         run: make build-seo
+
+      - name: test-dashboard (XSS regression)
+        run: make test-dashboard
