@@ -15,9 +15,7 @@ concurrency:
 jobs:
   rust:
     name: Rust workspace (system)
-    # Los runners self-hosted en luna solo deben ejecutar PRs del mismo repo, no de forks.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, luna]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
       run:
@@ -28,11 +26,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install system dependencies (PyO3)
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-dev
+
+      - name: Setup Node.js (build-seo)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Setup Rust toolchain (system/rust-toolchain.toml)
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           rust-src-dir: system
-          cache: false
+          cache: true
 
       - name: cargo check
         run: make check
