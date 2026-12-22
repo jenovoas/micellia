@@ -18,7 +18,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Extension, Path, Query, State,
     },
-    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri},
     response::IntoResponse,
     routing::{get, post, put},
     Json, Router,
@@ -43,6 +43,8 @@ use crate::truthsync::{
 const DEFAULT_TCP_BIND_ADDR: &str = "127.0.0.1";
 const TCP_PORT: u16 = 4000;
 const HTTP_PORT: u16 = 8080;
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; img-src 'self' data: blob:; media-src 'self'; connect-src 'self' ws: wss:; frame-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
+const PERMISSIONS_POLICY: &str = "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()";
 const PG_URL: &str = "postgresql://postgres:postgres@localhost:5432/micelia";
 const REDIS_URL: &str = "redis://127.0.0.1:6379/";
 const DEFAULT_TENANT_ID: &str = "micelia";
@@ -400,7 +402,31 @@ fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
         .merge(ws_route)
         .merge(protected_routes)
         .fallback_service(tower_http::services::ServeDir::new(static_dir))
+        .layer(axum::middleware::from_fn(apply_security_headers))
         .with_state(state)
+}
+
+async fn apply_security_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "SAMEORIGIN"),
+        ("permissions-policy", PERMISSIONS_POLICY),
+        ("content-security-policy", CONTENT_SECURITY_POLICY),
+    ] {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("strict-origin-when-cross-origin"));
+    response
 }
 
 fn resolve_tcp_bind_addr(raw: Option<String>, port: u16) -> String {
@@ -2719,5 +2745,45 @@ FwIDAQAB
         // La cookie antigua del portal no sirve en la tienda.
         let old = format!("Cookie: session={}\r\n", good);
         assert_eq!(call(&state, "GET", "/api/orders", &old, "").await.0, 401);
+    }
+
+    #[tokio::test]
+    async fn security_headers_are_added_to_app_responses() {
+        let state = test_state(None, None);
+        for path in ["/health", "/api/orders", "/no-existe"] {
+            let (_, response) = send_http(
+                state.clone(),
+                &format!(
+                    "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    path
+                ),
+            )
+            .await;
+            assert_eq!(
+                header_value(&response, "x-content-type-options: ").as_deref(),
+                Some("nosniff"),
+                "{path}"
+            );
+            assert_eq!(
+                header_value(&response, "x-frame-options: ").as_deref(),
+                Some("SAMEORIGIN"),
+                "{path}"
+            );
+            assert_eq!(
+                header_value(&response, "referrer-policy: ").as_deref(),
+                Some("strict-origin-when-cross-origin"),
+                "{path}"
+            );
+            assert_eq!(
+                header_value(&response, "permissions-policy: ").as_deref(),
+                Some(super::PERMISSIONS_POLICY),
+                "{path}"
+            );
+            assert_eq!(
+                header_value(&response, "content-security-policy: ").as_deref(),
+                Some(super::CONTENT_SECURITY_POLICY),
+                "{path}"
+            );
+        }
     }
 }
