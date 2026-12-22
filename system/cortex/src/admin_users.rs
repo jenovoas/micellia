@@ -1,0 +1,1307 @@
+//! Administración de usuarios del panel (PIN-130).
+//!
+//! - Todas las lecturas/escrituras se acotan al `tenant_id` verificado del token.
+//! - Solo el rol `admin` (nunca tokens máquina) gestiona usuarios.
+//! - Las contraseñas se guardan con bcrypt (coste por defecto 12 en producción)
+//!   y jamás se incluyen en respuestas, logs ni mensajes de error.
+//! - Correos e invitaciones/restablecimientos se almacenan como hash SHA-256;
+//!   el token en claro no se devuelve ni se registra.
+
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::{
+    extract::{
+        rejection::{JsonRejection, QueryRejection},
+        Extension, Path, Query, State,
+    },
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use base64::Engine;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+use crate::auth::{check_tenant_active, is_valid_tenant_id, AuthContext, AuthError};
+use crate::portal::SESSION_COOKIE;
+use crate::truthsync::sha256_hex;
+use crate::AppState;
+
+const MIN_PASSWORD_CHARS: usize = 12;
+const MAX_PASSWORD_BYTES: usize = 72;
+const MAX_NAME_CHARS: usize = 120;
+const MAX_EMAIL_LEN: usize = 254;
+const INVITATION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+const PASSWORD_RESET_TTL_SECS: i64 = 60 * 60;
+const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
+
+#[cfg(not(test))]
+const BCRYPT_COST: u32 = 12;
+#[cfg(test)]
+const BCRYPT_COST: u32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminUserRole {
+    Admin,
+    Employee,
+    Technician,
+    Monitoring,
+}
+
+impl AdminUserRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Employee => "employee",
+            Self::Technician => "technician",
+            Self::Monitoring => "monitoring",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "admin" => Some(Self::Admin),
+            "employee" => Some(Self::Employee),
+            "technician" => Some(Self::Technician),
+            "monitoring" => Some(Self::Monitoring),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminUserDto {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    pub role: AdminUserRole,
+    pub active: bool,
+    pub created_at: String,
+    pub last_login_at: Option<String>,
+}
+
+impl AdminUserDto {
+    fn from_row(row: &UserRow) -> Self {
+        Self {
+            id: row.id.to_string(),
+            email: row.email.clone(),
+            name: row.name.clone(),
+            role: row.role,
+            active: row.active,
+            created_at: row.created_at.clone(),
+            last_login_at: row.last_login_at.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct UserRow {
+    id: i64,
+    tenant_id: String,
+    email: String,
+    name: String,
+    role: AdminUserRole,
+    active: bool,
+    password_hash: Option<String>,
+    created_at: String,
+    last_login_at: Option<String>,
+}
+
+impl UserRow {
+    fn into_auth_context(self) -> AuthContext {
+        match self.role {
+            AdminUserRole::Admin => AuthContext {
+                tenant_id: self.tenant_id,
+                user_id: self.id.to_string(),
+                email: Some(self.email),
+                role: "admin".to_string(),
+                profile: "admin".to_string(),
+                is_machine: false,
+                // `None` distingue una sesión local ya validada de un JWT del portal.
+                session_id: None,
+            },
+            other => AuthContext {
+                tenant_id: self.tenant_id,
+                user_id: self.id.to_string(),
+                email: Some(self.email),
+                role: "client".to_string(),
+                profile: other.as_str().to_string(),
+                is_machine: false,
+                session_id: None,
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct MemoryStore {
+    users: Vec<UserRow>,
+    tokens: Vec<MemoryToken>,
+    next_token_id: i64,
+    sessions: Vec<MemorySession>,
+}
+
+#[allow(dead_code)]
+struct MemoryToken {
+    tenant_id: String,
+    user_id: i64,
+    purpose: &'static str,
+    token_hash: String,
+    expires_at: i64,
+    used: bool,
+}
+
+struct MemorySession {
+    tenant_id: String,
+    user_id: i64,
+    token_hash: String,
+    expires_at: i64,
+    revoked: bool,
+}
+
+pub struct AdminUsersStore {
+    allow_memory: bool,
+    memory: RwLock<MemoryStore>,
+}
+
+pub(crate) enum UpdateOutcome {
+    Updated(AdminUserDto),
+    NotFound,
+    LastAdmin,
+}
+
+impl AdminUsersStore {
+    pub fn new(allow_memory: bool) -> Self {
+        Self {
+            allow_memory,
+            memory: RwLock::new(MemoryStore {
+                next_token_id: 1,
+                ..MemoryStore::default()
+            }),
+        }
+    }
+
+    fn unavailable() -> AuthError {
+        AuthError::unavailable(
+            "users_store_unavailable",
+            "El almacén de usuarios no está configurado.",
+        )
+    }
+
+    fn db_error(error: tokio_postgres::Error) -> AuthError {
+        if error.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) {
+            return AuthError::unavailable(
+                "users_schema_missing",
+                "Falta aplicar la migración de usuarios del panel.",
+            );
+        }
+        eprintln!("AdminUsers: error de almacenamiento: {}", error);
+        AuthError::internal(
+            "users_store_error",
+            "No se pudieron guardar los datos de usuarios.",
+        )
+    }
+
+    async fn load_rows(
+        &self,
+        pg: Option<&tokio_postgres::Client>,
+        tenant_id: &str,
+    ) -> Result<Vec<UserRow>, AuthError> {
+        if let Some(client) = pg {
+            let rows = client
+                .query(
+                    "SELECT id, tenant_id, email, name, role, active, password_hash,
+                            created_at::text, last_login_at::text
+                     FROM admin_users WHERE tenant_id = $1 ORDER BY id ASC",
+                    &[&tenant_id],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            return rows.iter().map(row_to_user).collect();
+        }
+        if !self.allow_memory {
+            return Err(Self::unavailable());
+        }
+        let guard = self.memory.read().await;
+        Ok(guard
+            .users
+            .iter()
+            .filter(|u| u.tenant_id == tenant_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn find_user(
+        &self,
+        pg: Option<&tokio_postgres::Client>,
+        tenant_id: &str,
+        id: i64,
+    ) -> Result<Option<UserRow>, AuthError> {
+        if let Some(client) = pg {
+            let row = client
+                .query_opt(
+                    "SELECT id, tenant_id, email, name, role, active, password_hash,
+                            created_at::text, last_login_at::text
+                     FROM admin_users WHERE id = $1 AND tenant_id = $2",
+                    &[&id, &tenant_id],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            return row.as_ref().map(row_to_user).transpose();
+        }
+        if !self.allow_memory {
+            return Err(Self::unavailable());
+        }
+        let guard = self.memory.read().await;
+        Ok(guard
+            .users
+            .iter()
+            .find(|u| u.id == id && u.tenant_id == tenant_id)
+            .cloned())
+    }
+
+    pub async fn list_users(
+        &self,
+        pg: Option<&tokio_postgres::Client>,
+        tenant_id: &str,
+        search: Option<&str>,
+        role: Option<AdminUserRole>,
+        status: Option<&str>,
+    ) -> Result<(Vec<AdminUserDto>, usize), AuthError> {
+        let rows = self.load_rows(pg, tenant_id).await?;
+        let needle = search.map(str::to_lowercase);
+        let users: Vec<AdminUserDto> = rows
+            .iter()
+            .filter(|row| {
+                if let Some(role) = role {
+                    if row.role != role {
+                        return false;
+                    }
+                }
+                match status {
+                    Some("active") if !row.active => return false,
+                    Some("inactive") if row.active => return false,
+                    _ => {}
+                }
+                if let Some(needle) = &needle {
+                    let haystack = format!("{} {}", row.name, row.email).to_lowercase();
+                    if !haystack.contains(needle) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(AdminUserDto::from_row)
+            .collect();
+        let total = users.len();
+        Ok((users, total))
+    }
+
+    pub async fn create_user(
+        &self,
+        pg: Option<&tokio_postgres::Client>,
+        tenant_id: &str,
+        email: &str,
+        name: &str,
+        role: AdminUserRole,
+        password_hash: Option<&str>,
+        invitation_token_hash: Option<&str>,
+    ) -> Result<AdminUserDto, AuthError> {
+        if let Some(client) = pg {
+            let purpose = "invitation";
+            let result = client
+                .query_opt(
+                    "WITH new_user AS (
+                        INSERT INTO admin_users (tenant_id, email, name, role, active, password_hash)
+                        VALUES ($1, $2, $3, $4, TRUE, $5)
+                        RETURNING id, tenant_id, email, name, role, active, password_hash,
+                                  created_at::text, last_login_at::text
+                     ), token AS (
+                        INSERT INTO admin_user_tokens (tenant_id, user_id, purpose, token_hash, expires_at)
+                        SELECT $1, id, $6, $7, NOW() + ($8::bigint * INTERVAL '1 second')
+                        FROM new_user
+                        WHERE $7::text IS NOT NULL
+                     )
+                     SELECT * FROM new_user",
+                    &[
+                        &tenant_id,
+                        &email,
+                        &name,
+                        &role.as_str(),
+                        &password_hash,
+                        &purpose,
+                        &invitation_token_hash,
+                        &INVITATION_TTL_SECS,
+                    ],
+                )
+                .await;
+            return match result {
+                Ok(Some(row)) => Ok(AdminUserDto::from_row(&row_to_user(&row)?)),
+                Ok(None) => Err(AuthError::internal(
+                    "users_store_error",
+                    "No se pudo crear el usuario.",
+                )),
+                Err(error)
+                    if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) =>
+                {
+                    Err(duplicate_email())
+                }
+                Err(error) => Err(Self::db_error(error)),
+            };
+        }
+        if !self.allow_memory {
+            return Err(Self::unavailable());
+        }
+        let mut guard = self.memory.write().await;
+        if guard
+            .users
+            .iter()
+            .any(|u| u.tenant_id == tenant_id && u.email.eq_ignore_ascii_case(email))
+        {
+            return Err(duplicate_email());
+        }
+        let id = guard.users.iter().map(|u| u.id).max().unwrap_or(0) + 1;
+        let now = current_utc_timestamp();
+        let row = UserRow {
+            id,
+            tenant_id: tenant_id.to_string(),
+            email: email.to_string(),
+            name: name.to_string(),
+            role,
+            active: true,
+            password_hash: password_hash.map(str::to_string),
+            created_at: now,
+            last_login_at: None,
+        };
+        guard.users.push(row.clone());
+        if let Some(token_hash) = invitation_token_hash {
+            let token_id = guard.next_token_id;
+            guard.next_token_id += 1;
+            guard.tokens.push(MemoryToken {
+                tenant_id: tenant_id.to_string(),
+                user_id: id,
+                purpose: "invitation",
+                token_hash: token_hash.to_string(),
+                expires_at: unix_now() + INVITATION_TTL_SECS,
+                used: false,
+            });
+            let _ = token_id;
+        }
+        Ok(AdminUserDto::from_row(&row))
+    }
+
+    pub async fn update_user(
+        &self,
+        pg: Option<&tokio_postgres::Client>,
+        tenant_id: &str,
+        id: i64,
+        role: Option<AdminUserRole>,
+        active: Option<bool>,
+    ) -> Result<UpdateOutcome, AuthError> {
+        if let Some(client) = pg {
+            let current = match self.find_user(pg, tenant_id, id).await? {
+                Some(user) => user,
+                None => return Ok(UpdateOutcome::NotFound),
+            };
+            let new_role = role.unwrap_or(current.role);
+            let new_active = active.unwrap_or(current.active);
+            let rows = client
+                .query(
+                    "WITH locked_admins AS MATERIALIZED (
+                        SELECT id FROM admin_users
+                        WHERE tenant_id = $2 AND role = 'admin' AND active = TRUE
+                        FOR UPDATE
+                     ), updated AS (
+                        UPDATE admin_users
+                        SET role = $3, active = $4, updated_at = NOW()
+                        WHERE id = $1 AND tenant_id = $2
+                          AND (
+                            NOT (role = 'admin' AND active = TRUE)
+                            OR ($3 = 'admin' AND $4 = TRUE)
+                            OR (SELECT COUNT(*) FROM locked_admins) > 1
+                          )
+                        RETURNING id, tenant_id, email, name, role, active, password_hash,
+                                  created_at::text, last_login_at::text
+                     )
+                     SELECT * FROM updated",
+                    &[&id, &tenant_id, &new_role.as_str(), &new_active],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            if let Some(row) = rows.first() {
+                let updated = AdminUserDto::from_row(&row_to_user(row)?);
+                if !new_active {
+                    client
+                        .execute(
+                            "UPDATE admin_user_sessions SET revoked_at = NOW()
+                             WHERE tenant_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+                            &[&tenant_id, &id],
+                        )
+                        .await
+                        .map_err(Self::db_error)?;
+                }
+                return Ok(UpdateOutcome::Updated(updated));
+            }
+            let still_there = self.find_user(pg, tenant_id, id).await?.is_some();
+            if still_there {
+                Ok(UpdateOutcome::LastAdmin)
+            } else {
+                Ok(UpdateOutcome::NotFound)
+            }
+        } else {
+            if !self.allow_memory {
+                return Err(Self::unavailable());
+            }
+            let mut guard = self.memory.write().await;
+            let active_admins = guard
+                .users
+                .iter()
+                .filter(|u| u.tenant_id == tenant_id && u.role == AdminUserRole::Admin && u.active)
+                .count();
+            let Some(target) = guard
+                .users
+                .iter_mut()
+                .find(|u| u.id == id && u.tenant_id == tenant_id)
+            else {
+                return Ok(UpdateOutcome::NotFound);
+            };
+            let new_role = role.unwrap_or(target.role);
+            let new_active = active.unwrap_or(target.active);
+            if target.role == AdminUserRole::Admin
+                && target.active
+                && (new_role != AdminUserRole::Admin || !new_active)
+                && active_admins <= 1
+            {
+                return Ok(UpdateOutcome::LastAdmin);
+            }
+            target.role = new_role;
+            target.active = new_active;
+            let updated = AdminUserDto::from_row(&target.clone());
+            if !new_active {
+                for session in guard.sessions.iter_mut() {
+                    if session.tenant_id == tenant_id && session.user_id == id {
+                        session.revoked = true;
+                    }
+                }
+            }
+            Ok(UpdateOutcome::Updated(updated))
+        }
+    }
+
+    pub async fn set_password(
+        &self,
+        pg: Option<&tokio_postgres::Client>,
+        tenant_id: &str,
+        id: i64,
+        password_hash: &str,
+    ) -> Result<bool, AuthError> {
+        if let Some(client) = pg {
+            let row = client
+                .query_opt(
+                    "WITH updated AS (
+                        UPDATE admin_users SET password_hash = $3, updated_at = NOW()
+                        WHERE id = $1 AND tenant_id = $2
+                        RETURNING id
+                     ), revoked AS (
+                        UPDATE admin_user_sessions SET revoked_at = NOW()
+                        WHERE tenant_id = $2 AND user_id = (SELECT id FROM updated) AND revoked_at IS NULL
+                     ), used_tokens AS (
+                        UPDATE admin_user_tokens SET used_at = NOW()
+                        WHERE tenant_id = $2 AND user_id = (SELECT id FROM updated)
+                          AND purpose = 'password_reset' AND used_at IS NULL
+                     )
+                     SELECT id FROM updated",
+                    &[&id, &tenant_id, &password_hash],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            return Ok(row.is_some());
+        }
+        if !self.allow_memory {
+            return Err(Self::unavailable());
+        }
+        let mut guard = self.memory.write().await;
+        let Some(target) = guard
+            .users
+            .iter_mut()
+            .find(|u| u.id == id && u.tenant_id == tenant_id)
+        else {
+            return Ok(false);
+        };
+        target.password_hash = Some(password_hash.to_string());
+        for session in guard.sessions.iter_mut() {
+            if session.tenant_id == tenant_id && session.user_id == id {
+                session.revoked = true;
+            }
+        }
+        for token in guard.tokens.iter_mut() {
+            if token.tenant_id == tenant_id
+                && token.user_id == id
+                && token.purpose == "password_reset"
+            {
+                token.used = true;
+            }
+        }
+        Ok(true)
+    }
+
+    pub async fn issue_password_reset_token(
+        &self,
+        pg: Option<&tokio_postgres::Client>,
+        tenant_id: &str,
+        id: i64,
+        token_hash: &str,
+    ) -> Result<bool, AuthError> {
+        if let Some(client) = pg {
+            let result = client
+                .execute(
+                    "INSERT INTO admin_user_tokens (tenant_id, user_id, purpose, token_hash, expires_at)
+                     SELECT $1, id, 'password_reset', $3, NOW() + ($4::bigint * INTERVAL '1 second')
+                     FROM admin_users WHERE id = $2 AND tenant_id = $1",
+                    &[&tenant_id, &id, &token_hash, &PASSWORD_RESET_TTL_SECS],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            return Ok(result > 0);
+        }
+        if !self.allow_memory {
+            return Err(Self::unavailable());
+        }
+        let mut guard = self.memory.write().await;
+        if !guard
+            .users
+            .iter()
+            .any(|u| u.id == id && u.tenant_id == tenant_id)
+        {
+            return Ok(false);
+        }
+        let token_id = guard.next_token_id;
+        guard.next_token_id += 1;
+        let _ = token_id;
+        guard.tokens.push(MemoryToken {
+            tenant_id: tenant_id.to_string(),
+            user_id: id,
+            purpose: "password_reset",
+            token_hash: token_hash.to_string(),
+            expires_at: unix_now() + PASSWORD_RESET_TTL_SECS,
+            used: false,
+        });
+        Ok(true)
+    }
+
+    pub async fn find_user_by_email(
+        &self,
+        pg: Option<&tokio_postgres::Client>,
+        tenant_id: &str,
+        email: &str,
+    ) -> Result<Option<UserRow>, AuthError> {
+        if let Some(client) = pg {
+            let row = client
+                .query_opt(
+                    "SELECT id, tenant_id, email, name, role, active, password_hash,
+                            created_at::text, last_login_at::text
+                     FROM admin_users
+                     WHERE tenant_id = $1 AND lower(email) = lower($2)
+                     LIMIT 1",
+                    &[&tenant_id, &email],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            return row.as_ref().map(row_to_user).transpose();
+        }
+        if !self.allow_memory {
+            return Err(Self::unavailable());
+        }
+        let guard = self.memory.read().await;
+        Ok(guard
+            .users
+            .iter()
+            .find(|u| u.tenant_id == tenant_id && u.email.eq_ignore_ascii_case(email))
+            .cloned())
+    }
+
+    pub async fn record_login(
+        &self,
+        pg: Option<&tokio_postgres::Client>,
+        tenant_id: &str,
+        id: i64,
+        session_token_hash: &str,
+    ) -> Result<Option<UserRow>, AuthError> {
+        if let Some(client) = pg {
+            let row = client
+                .query_opt(
+                    "WITH updated AS (
+                        UPDATE admin_users SET last_login_at = NOW(), updated_at = NOW()
+                        WHERE id = $1 AND tenant_id = $2 AND active = TRUE
+                        RETURNING id, tenant_id, email, name, role, active, password_hash,
+                                  created_at::text, last_login_at::text
+                     ), new_session AS (
+                        INSERT INTO admin_user_sessions (token_hash, user_id, tenant_id, expires_at)
+                        SELECT $3, id, tenant_id, NOW() + ($4::bigint * INTERVAL '1 second')
+                        FROM updated
+                     )
+                     SELECT * FROM updated",
+                    &[&id, &tenant_id, &session_token_hash, &SESSION_TTL_SECS],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            return row.as_ref().map(row_to_user).transpose();
+        }
+        if !self.allow_memory {
+            return Err(Self::unavailable());
+        }
+        let mut guard = self.memory.write().await;
+        let Some(target) = guard
+            .users
+            .iter_mut()
+            .find(|u| u.id == id && u.tenant_id == tenant_id && u.active)
+        else {
+            return Ok(None);
+        };
+        target.last_login_at = Some(current_utc_timestamp());
+        let updated = target.clone();
+        guard.sessions.push(MemorySession {
+            tenant_id: tenant_id.to_string(),
+            user_id: id,
+            token_hash: session_token_hash.to_string(),
+            expires_at: unix_now() + SESSION_TTL_SECS,
+            revoked: false,
+        });
+        Ok(Some(updated))
+    }
+
+    pub async fn authenticate_session(
+        &self,
+        pg: Option<&tokio_postgres::Client>,
+        token: &str,
+    ) -> Result<Option<UserRow>, AuthError> {
+        let token_hash = sha256_hex(token);
+        if let Some(client) = pg {
+            let row = client
+                .query_opt(
+                    "SELECT u.id, u.tenant_id, u.email, u.name, u.role, u.active, u.password_hash,
+                            u.created_at::text, u.last_login_at::text
+                     FROM admin_user_sessions s
+                     JOIN admin_users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id
+                     WHERE s.token_hash = $1 AND s.revoked_at IS NULL
+                       AND s.expires_at > NOW() AND u.active = TRUE
+                     LIMIT 1",
+                    &[&token_hash],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            return row.as_ref().map(row_to_user).transpose();
+        }
+        if !self.allow_memory {
+            return Ok(None);
+        }
+        let guard = self.memory.read().await;
+        let now = unix_now();
+        let Some(session) = guard
+            .sessions
+            .iter()
+            .find(|s| s.token_hash == token_hash && !s.revoked && s.expires_at > now)
+        else {
+            return Ok(None);
+        };
+        Ok(guard
+            .users
+            .iter()
+            .find(|u| u.id == session.user_id && u.tenant_id == session.tenant_id && u.active)
+            .cloned())
+    }
+
+    pub async fn revoke_session(
+        &self,
+        pg: Option<&tokio_postgres::Client>,
+        token: &str,
+    ) -> Result<(), AuthError> {
+        let token_hash = sha256_hex(token);
+        if let Some(client) = pg {
+            client
+                .execute(
+                    "UPDATE admin_user_sessions SET revoked_at = NOW()
+                     WHERE token_hash = $1 AND revoked_at IS NULL",
+                    &[&token_hash],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            return Ok(());
+        }
+        if !self.allow_memory {
+            return Err(Self::unavailable());
+        }
+        let mut guard = self.memory.write().await;
+        for session in guard.sessions.iter_mut() {
+            if session.token_hash == token_hash {
+                session.revoked = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn duplicate_email() -> AuthError {
+    AuthError::conflict(
+        "email_conflict",
+        "Ya existe un usuario con ese correo electrónico.",
+    )
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn current_utc_timestamp() -> String {
+    crate::current_utc_timestamp()
+}
+
+fn row_to_user(row: &tokio_postgres::Row) -> Result<UserRow, AuthError> {
+    let role_str: String = row.get(4);
+    let role = AdminUserRole::parse(&role_str)
+        .filter(|r| r.as_str() == role_str)
+        .ok_or_else(|| {
+            AuthError::internal(
+                "users_store_error",
+                "Rol de usuario inválido en almacenamiento.",
+            )
+        })?;
+    Ok(UserRow {
+        id: row.get(0),
+        tenant_id: row.get(1),
+        email: row.get(2),
+        name: row.get(3),
+        role,
+        active: row.get(5),
+        password_hash: row.get(6),
+        created_at: row.get(7),
+        last_login_at: row.get(8),
+    })
+}
+
+fn require_admin(auth: &AuthContext) -> Result<(), AuthError> {
+    if !auth.is_admin() {
+        return Err(AuthError::forbidden(
+            "forbidden_role",
+            "Solo administración puede gestionar usuarios.",
+        ));
+    }
+    Ok(())
+}
+
+fn invalid_payload() -> AuthError {
+    AuthError::bad_request("invalid_payload", "Cuerpo de la solicitud inválido.")
+}
+
+fn invalid_query() -> AuthError {
+    AuthError::bad_request("invalid_query", "Parámetros de consulta inválidos.")
+}
+
+fn user_not_found() -> AuthError {
+    AuthError::not_found("user_not_found", "Usuario no encontrado.")
+}
+
+fn parse_user_id(raw: &str) -> Result<i64, AuthError> {
+    let id = raw.trim().parse::<i64>().map_err(|_| user_not_found())?;
+    if id <= 0 {
+        return Err(user_not_found());
+    }
+    Ok(id)
+}
+
+fn normalize_name(raw: &str) -> Result<String, AuthError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(AuthError::bad_request(
+            "invalid_name",
+            "Ingresa el nombre del usuario.",
+        ));
+    }
+    if name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control) {
+        return Err(AuthError::bad_request(
+            "invalid_name",
+            "Nombre de usuario inválido.",
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn normalize_email(raw: &str) -> Result<String, AuthError> {
+    let email = raw.trim().to_ascii_lowercase();
+    if email.is_empty() || email.len() > MAX_EMAIL_LEN {
+        return Err(AuthError::bad_request(
+            "invalid_email",
+            "Ingresa un correo electrónico válido.",
+        ));
+    }
+    if email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AuthError::bad_request(
+            "invalid_email",
+            "Ingresa un correo electrónico válido.",
+        ));
+    }
+    let Some((local, domain)) = email.rsplit_once('@') else {
+        return Err(AuthError::bad_request(
+            "invalid_email",
+            "Ingresa un correo electrónico válido.",
+        ));
+    };
+    let valid_local = !local.is_empty()
+        && local.len() <= 64
+        && !local.contains('@')
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'));
+    let valid_domain = !domain.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains("..")
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    if !valid_local || !valid_domain {
+        return Err(AuthError::bad_request(
+            "invalid_email",
+            "Ingresa un correo electrónico válido.",
+        ));
+    }
+    Ok(email)
+}
+
+fn validate_password(password: &str) -> Result<(), AuthError> {
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(AuthError::bad_request(
+            "weak_password",
+            "La contraseña debe tener al menos 12 caracteres.",
+        ));
+    }
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err(AuthError::bad_request(
+            "password_too_long",
+            "La contraseña no puede superar 72 bytes.",
+        ));
+    }
+    Ok(())
+}
+
+async fn hash_password(password: String) -> Result<String, AuthError> {
+    tokio::task::spawn_blocking(move || bcrypt::hash(password, BCRYPT_COST))
+        .await
+        .map_err(|_| AuthError::internal("hash_failed", "No se pudo proteger la contraseña."))?
+        .map_err(|_| AuthError::internal("hash_failed", "No se pudo proteger la contraseña."))
+}
+
+async fn verify_password(password: String, hash: String) -> bool {
+    tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
+        .await
+        .unwrap_or(false)
+}
+
+fn dummy_password_hash() -> String {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        bcrypt::hash("micelia-dummy-password-not-a-secret", BCRYPT_COST)
+            .unwrap_or_else(|_| "invalid-dummy-hash".to_string())
+    })
+    .clone()
+}
+
+fn generate_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn parse_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AuthError> {
+    payload
+        .map(|Json(value)| value)
+        .map_err(|_| invalid_payload())
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ListUsersQuery {
+    search: Option<String>,
+    role: Option<String>,
+    status: Option<String>,
+}
+
+pub async fn list_users(
+    State(state): State<std::sync::Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    query: Result<Query<ListUsersQuery>, QueryRejection>,
+) -> Result<Json<serde_json::Value>, AuthError> {
+    require_admin(&auth)?;
+    let Query(query) = query.map_err(|_| invalid_query())?;
+    let search = match query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(search) if search.chars().count() > 120 => {
+            return Err(AuthError::bad_request(
+                "invalid_search",
+                "El término de búsqueda es demasiado largo.",
+            ));
+        }
+        Some(search) => Some(search.to_string()),
+        None => None,
+    };
+    let role = match query
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            AdminUserRole::parse(raw)
+                .ok_or_else(|| AuthError::bad_request("invalid_role", "Rol de filtro inválido."))?,
+        ),
+        None => None,
+    };
+    let status = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("active") => Some("active"),
+        Some("inactive") => Some("inactive"),
+        Some(_) => {
+            return Err(AuthError::bad_request(
+                "invalid_status",
+                "Estado de filtro inválido.",
+            ));
+        }
+        None => None,
+    };
+    let (users, total) = state
+        .admin_users
+        .list_users(
+            state.pg_client.as_ref(),
+            &auth.tenant_id,
+            search.as_deref(),
+            role,
+            status,
+        )
+        .await?;
+    Ok(Json(serde_json::json!({ "users": users, "total": total })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateUserRequest {
+    name: String,
+    email: String,
+    role: AdminUserRole,
+    send_invitation: bool,
+    password: Option<String>,
+}
+
+pub async fn create_user(
+    State(state): State<std::sync::Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    payload: Result<Json<CreateUserRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, AuthError> {
+    require_admin(&auth)?;
+    let payload = parse_json(payload)?;
+    let name = normalize_name(&payload.name)?;
+    let email = normalize_email(&payload.email)?;
+
+    let (password_hash, invitation_token_hash) = if payload.send_invitation {
+        if payload.password.is_some() {
+            return Err(AuthError::bad_request(
+                "password_not_allowed",
+                "No envíes contraseña cuando la invitación está activa.",
+            ));
+        }
+        (None, Some(sha256_hex(&generate_token())))
+    } else {
+        let password = payload.password.as_deref().ok_or_else(|| {
+            AuthError::bad_request(
+                "password_required",
+                "La contraseña temporal es obligatoria.",
+            )
+        })?;
+        validate_password(password)?;
+        let hash = hash_password(password.to_string()).await?;
+        (Some(hash), None)
+    };
+
+    let user = state
+        .admin_users
+        .create_user(
+            state.pg_client.as_ref(),
+            &auth.tenant_id,
+            &email,
+            &name,
+            payload.role,
+            password_hash.as_deref(),
+            invitation_token_hash.as_deref(),
+        )
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "user": user,
+            "invitation_sent": payload.send_invitation,
+        })),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateUserRequest {
+    role: Option<AdminUserRole>,
+    active: Option<bool>,
+}
+
+pub async fn update_user(
+    State(state): State<std::sync::Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Path(raw_id): Path<String>,
+    payload: Result<Json<UpdateUserRequest>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, AuthError> {
+    require_admin(&auth)?;
+    let id = parse_user_id(&raw_id)?;
+    let payload = parse_json(payload)?;
+    if payload.role.is_none() && payload.active.is_none() {
+        return Err(AuthError::bad_request(
+            "no_changes",
+            "No hay cambios para guardar.",
+        ));
+    }
+    match state
+        .admin_users
+        .update_user(
+            state.pg_client.as_ref(),
+            &auth.tenant_id,
+            id,
+            payload.role,
+            payload.active,
+        )
+        .await?
+    {
+        UpdateOutcome::Updated(user) => Ok(Json(serde_json::json!({ "user": user }))),
+        UpdateOutcome::NotFound => Err(user_not_found()),
+        UpdateOutcome::LastAdmin => Err(AuthError::conflict(
+            "last_admin",
+            "No se puede desactivar ni degradar al último administrador activo.",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResetPasswordRequest {
+    mode: String,
+    temporary_password: Option<String>,
+}
+
+pub async fn reset_password(
+    State(state): State<std::sync::Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Path(raw_id): Path<String>,
+    payload: Result<Json<ResetPasswordRequest>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, AuthError> {
+    require_admin(&auth)?;
+    let id = parse_user_id(&raw_id)?;
+    let payload = parse_json(payload)?;
+    let mode = payload.mode.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "email" => {
+            if payload.temporary_password.is_some() {
+                return Err(AuthError::bad_request(
+                    "invalid_payload",
+                    "No envíes contraseña temporal en modo email.",
+                ));
+            }
+            if state
+                .admin_users
+                .find_user(state.pg_client.as_ref(), &auth.tenant_id, id)
+                .await?
+                .is_none()
+            {
+                return Err(user_not_found());
+            }
+            let token_hash = sha256_hex(&generate_token());
+            if !state
+                .admin_users
+                .issue_password_reset_token(
+                    state.pg_client.as_ref(),
+                    &auth.tenant_id,
+                    id,
+                    &token_hash,
+                )
+                .await?
+            {
+                return Err(user_not_found());
+            }
+            Ok(Json(serde_json::json!({
+                "user_id": id.to_string(),
+                "mode": "email",
+                "status": "sent",
+            })))
+        }
+        "temporary" => {
+            let password = payload.temporary_password.as_deref().ok_or_else(|| {
+                AuthError::bad_request(
+                    "password_required",
+                    "La contraseña temporal es obligatoria.",
+                )
+            })?;
+            validate_password(password)?;
+            let hash = hash_password(password.to_string()).await?;
+            if !state
+                .admin_users
+                .set_password(state.pg_client.as_ref(), &auth.tenant_id, id, &hash)
+                .await?
+            {
+                return Err(user_not_found());
+            }
+            Ok(Json(serde_json::json!({
+                "user_id": id.to_string(),
+                "mode": "temporary",
+                "status": "updated",
+            })))
+        }
+        _ => Err(AuthError::bad_request(
+            "invalid_mode",
+            "Modo de restablecimiento inválido.",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginRequest {
+    email: String,
+    password: String,
+}
+
+fn invalid_credentials() -> AuthError {
+    AuthError::unauthorized("invalid_credentials", "Correo o contraseña incorrectos.")
+}
+
+pub async fn login(
+    State(state): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    payload: Result<Json<LoginRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, AuthError> {
+    let payload = parse_json(payload)?;
+    let email = normalize_email(&payload.email).map_err(|_| invalid_credentials())?;
+    if payload.password.is_empty() || payload.password.len() > 1024 {
+        verify_password(payload.password, dummy_password_hash()).await;
+        return Err(invalid_credentials());
+    }
+
+    let tenant_id = match headers.get("x-tenant-id") {
+        Some(value) => {
+            let raw = value.to_str().map_err(|_| invalid_credentials())?.trim();
+            if !is_valid_tenant_id(raw) {
+                return Err(AuthError::bad_request(
+                    "invalid_tenant",
+                    "Identificador de organización inválido.",
+                ));
+            }
+            raw.to_string()
+        }
+        None => state.default_tenant_id.clone(),
+    };
+    check_tenant_active(state.pg_client.as_ref(), &tenant_id).await?;
+
+    let Some(user) = state
+        .admin_users
+        .find_user_by_email(state.pg_client.as_ref(), &tenant_id, &email)
+        .await?
+    else {
+        verify_password(payload.password, dummy_password_hash()).await;
+        return Err(invalid_credentials());
+    };
+
+    let password_ok = match user.password_hash.as_deref().filter(|h| !h.is_empty()) {
+        Some(hash) => verify_password(payload.password, hash.to_string()).await,
+        None => {
+            verify_password(payload.password, dummy_password_hash()).await;
+            false
+        }
+    };
+    if !password_ok || !user.active {
+        return Err(invalid_credentials());
+    }
+
+    let token = generate_token();
+    let token_hash = sha256_hex(&token);
+    let Some(updated) = state
+        .admin_users
+        .record_login(state.pg_client.as_ref(), &tenant_id, user.id, &token_hash)
+        .await?
+    else {
+        return Err(invalid_credentials());
+    };
+
+    let cookie = format!(
+        "{SESSION_COOKIE}={token}; Max-Age={SESSION_TTL_SECS}; Path=/; HttpOnly; Secure; SameSite=Lax"
+    );
+    let cookie_value = HeaderValue::from_str(&cookie)
+        .map_err(|_| AuthError::internal("session_error", "No se pudo iniciar la sesión."))?;
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(header::SET_COOKIE, cookie_value);
+    Ok((
+        response_headers,
+        Json(serde_json::json!({
+            "status": "ok",
+            "user": AdminUserDto::from_row(&updated),
+        })),
+    ))
+}
+
+pub async fn authenticate_local_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    allow_query: bool,
+) -> Result<Option<AuthContext>, AuthError> {
+    let Some(token) = crate::auth::extract_opaque_session_token(headers) else {
+        return Ok(None);
+    };
+    let requested_tenant = crate::auth::extract_requested_tenant(headers, uri, allow_query);
+    if let Some(ref req) = requested_tenant {
+        if !is_valid_tenant_id(req) {
+            return Err(AuthError::bad_request(
+                "invalid_tenant",
+                "Identificador de organización inválido.",
+            ));
+        }
+    }
+    let Some(user) = state
+        .admin_users
+        .authenticate_session(state.pg_client.as_ref(), &token)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if let Some(req) = requested_tenant {
+        if req != user.tenant_id {
+            return Err(AuthError::forbidden(
+                "cross_tenant_denied",
+                "Acceso cross-tenant rechazado.",
+            ));
+        }
+    }
+    Ok(Some(user.into_auth_context()))
+}

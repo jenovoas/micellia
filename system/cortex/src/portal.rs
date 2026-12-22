@@ -26,7 +26,7 @@ pub struct PortalStore {
     cache: Mutex<HashMap<String, (Instant, bool)>>,
 }
 
-fn valid_base(url: &str) -> bool {
+pub fn valid_base(url: &str) -> bool {
     let host_only = |rest: &str| !rest.is_empty() && !rest.contains(['/', '?', '#', '@']);
     url.strip_prefix("https://").is_some_and(host_only)
         || url.strip_prefix("http://127.0.0.1:").is_some_and(host_only)

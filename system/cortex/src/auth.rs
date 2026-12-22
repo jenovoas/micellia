@@ -71,6 +71,11 @@ impl AuthContext {
                 !mine.trim().is_empty() && mine.trim().eq_ignore_ascii_case(customer_email.trim())
             })
     }
+
+    /// Gestión de usuarios: solo rol `admin` humano; los tokens de servicio nunca.
+    pub fn is_admin(&self) -> bool {
+        !self.is_machine && self.role == "admin"
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +113,30 @@ impl AuthError {
     pub fn bad_request(code: &'static str, message: &'static str) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            code,
+            message,
+        }
+    }
+
+    pub fn not_found(code: &'static str, message: &'static str) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code,
+            message,
+        }
+    }
+
+    pub fn conflict(code: &'static str, message: &'static str) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code,
+            message,
+        }
+    }
+
+    pub fn internal(code: &'static str, message: &'static str) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
             code,
             message,
         }
@@ -246,7 +275,11 @@ fn extract_token(headers: &HeaderMap) -> Option<PresentedToken> {
     None
 }
 
-fn extract_requested_tenant(headers: &HeaderMap, uri: &Uri, allow_query: bool) -> Option<String> {
+pub fn extract_requested_tenant(
+    headers: &HeaderMap,
+    uri: &Uri,
+    allow_query: bool,
+) -> Option<String> {
     if let Some(val) = headers.get("x-tenant-id") {
         if let Ok(s) = val.to_str() {
             let trimmed = s.trim();
@@ -268,12 +301,20 @@ fn extract_requested_tenant(headers: &HeaderMap, uri: &Uri, allow_query: bool) -
     None
 }
 
-fn looks_like_jwt(token: &str) -> bool {
+pub fn looks_like_jwt(token: &str) -> bool {
     let mut parts = token.split('.');
     matches!(
         (parts.next(), parts.next(), parts.next(), parts.next()),
         (Some(h), Some(p), Some(s), None) if !h.is_empty() && !p.is_empty() && !s.is_empty()
     )
+}
+
+/// Token opaco de sesión local (no JWT) presentado por cookie o Bearer.
+pub fn extract_opaque_session_token(headers: &HeaderMap) -> Option<String> {
+    match extract_token(headers)? {
+        PresentedToken::BearerOrCookie(token) if !looks_like_jwt(&token) => Some(token),
+        _ => None,
+    }
 }
 
 pub fn verify_rs256_jwt(

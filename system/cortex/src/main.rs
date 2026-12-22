@@ -1,3 +1,4 @@
+mod admin_users;
 mod auth;
 mod catalog;
 mod portal;
@@ -20,7 +21,7 @@ use axum::{
     },
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri},
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
 use tokio::sync::{broadcast, RwLock};
 
+use crate::admin_users::AdminUsersStore;
 use crate::auth::{
     authenticate_request, check_tenant_active, extract_cookie_value, is_valid_tenant_id,
     parse_jwt_issuer, parse_jwt_public_key, parse_non_empty_env, AuthContext, AuthError,
@@ -132,6 +134,10 @@ struct AppState {
     jwt_issuer: String,
     /// Ingreso con la cuenta del portal; sin configurar, ningún usuario entra.
     portal: Option<PortalStore>,
+    /// Origen público propio para exigir Origin en escrituras con cookie.
+    store_origin: Option<String>,
+    /// Usuarios del panel y sesiones locales (PIN-130).
+    admin_users: AdminUsersStore,
     default_tenant_id: String,
     /// Solo desarrollo: aceptar pedidos en memoria cuando no hay PostgreSQL.
     allow_memory_orders: bool,
@@ -222,6 +228,17 @@ async fn main() {
         ChamberState::for_tenant(&default_tenant_id),
     );
 
+    let allow_memory_users = std::env::var("MICELIA_ALLOW_MEMORY_USERS").is_ok_and(|v| v == "1");
+    if !allow_memory_users && pg_client.is_none() {
+        eprintln!("AVISO: Sin PostgreSQL, los endpoints /api/admin/users responderán 503 hasta configurar la base o MICELIA_ALLOW_MEMORY_USERS=1 (solo desarrollo).");
+    }
+    let portal = PortalStore::from_env();
+    let store_origin = portal.as_ref().map(|p| p.origin.clone()).or_else(|| {
+        parse_non_empty_env(std::env::var("STORE_PUBLIC_ORIGIN").ok())
+            .map(|o| o.trim_end_matches('/').to_string())
+            .filter(|o| portal::valid_base(o))
+    });
+
     let app_state = Arc::new(AppState {
         chambers: RwLock::new(initial_chambers),
         tx,
@@ -230,7 +247,9 @@ async fn main() {
         orders_api_token,
         jwt_decoding_key,
         jwt_issuer,
-        portal: PortalStore::from_env(),
+        portal,
+        store_origin,
+        admin_users: AdminUsersStore::new(allow_memory_users),
         default_tenant_id,
         allow_memory_orders: std::env::var("MICELIA_ALLOW_MEMORY_ORDERS").is_ok_and(|v| v == "1"),
         memory_orders: RwLock::new(HashMap::new()),
@@ -383,6 +402,15 @@ fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
         .route("/api/orders", get(get_orders).post(create_order))
         .route("/api/orders/status", put(update_order_status))
         .route("/api/truthsync/verify", get(verify_truthsync))
+        .route(
+            "/api/admin/users",
+            get(admin_users::list_users).post(admin_users::create_user),
+        )
+        .route("/api/admin/users/:id", patch(admin_users::update_user))
+        .route(
+            "/api/admin/users/:id/reset-password",
+            post(admin_users::reset_password),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -393,6 +421,7 @@ fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
         .route("/api/store/catalog", get(get_store_catalog))
         .route("/api/store/checkout", post(public_checkout))
         .route("/api/store/orders/:id", get(get_public_order_status))
+        .route("/api/admin/auth/login", post(admin_users::login))
         .route("/api/auth/portal/start", get(portal_login_start))
         .route(CALLBACK_PATH, get(portal_login_callback))
         .route("/api/auth/portal/logout", post(portal_logout));
@@ -566,7 +595,18 @@ async fn authorize_request(
         allow_query,
     ) {
         Ok(ctx) => ctx,
-        Err(err) => return err.into_response(),
+        Err(err) => match admin_users::authenticate_local_session(
+            &state,
+            request.headers(),
+            request.uri(),
+            allow_query,
+        )
+        .await
+        {
+            Ok(Some(ctx)) => ctx,
+            Ok(None) => return err.into_response(),
+            Err(local_err) => return local_err.into_response(),
+        },
     };
 
     // La cookie viaja sola desde cualquier subdominio: se exige el origen propio.
@@ -590,15 +630,22 @@ async fn authorize_request(
 
 fn own_origin(state: &AppState, headers: &HeaderMap) -> bool {
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    state
-        .portal
-        .as_ref()
-        .is_some_and(|portal| origin == Some(portal.origin.as_str()))
+    origin.is_some()
+        && (state
+            .portal
+            .as_ref()
+            .is_some_and(|portal| origin == Some(portal.origin.as_str()))
+            || state
+                .store_origin
+                .as_deref()
+                .is_some_and(|own| origin == Some(own)))
 }
 
 /// Las sesiones de usuario valen mientras el portal las confirme (falla cerrado).
+/// Las sesiones locales del panel se validan por token opaco y usuario activo en
+/// `authenticate_local_session`, así que aquí se omiten.
 async fn check_store_session(state: &AppState, auth: &AuthContext) -> Result<(), AuthError> {
-    if auth.is_machine {
+    if auth.is_machine || auth.session_id.is_none() {
         return Ok(());
     }
     let unavailable =
@@ -711,23 +758,33 @@ async fn portal_logout(
     }
     let token = extract_cookie_value(&headers, SESSION_COOKIE);
     let mut revoked = true;
-    if let (Some(token), Some(portal)) = (token, state.portal.as_ref()) {
-        let mut presented = HeaderMap::new();
-        if let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {token}")) {
-            presented.insert(header::AUTHORIZATION, bearer);
-        }
-        // Un token inválido o vencido ya no da acceso: no hay nada que revocar.
-        if let Ok(auth) = authenticate_request(
-            state.jwt_decoding_key.as_ref(),
-            &state.jwt_issuer,
-            None,
-            &presented,
-            &Uri::from_static("/"),
-            false,
-        ) {
-            if let Some(id) = auth.session_id.as_deref() {
-                revoked = portal.revoke(id).await.is_ok();
+    if let Some(token) = token {
+        if auth::looks_like_jwt(&token) {
+            if let Some(portal) = state.portal.as_ref() {
+                let mut presented = HeaderMap::new();
+                if let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                    presented.insert(header::AUTHORIZATION, bearer);
+                }
+                // Un token inválido o vencido ya no da acceso: no hay nada que revocar.
+                if let Ok(auth) = authenticate_request(
+                    state.jwt_decoding_key.as_ref(),
+                    &state.jwt_issuer,
+                    None,
+                    &presented,
+                    &Uri::from_static("/"),
+                    false,
+                ) {
+                    if let Some(id) = auth.session_id.as_deref() {
+                        revoked = portal.revoke(id).await.is_ok();
+                    }
+                }
             }
+        } else {
+            revoked = state
+                .admin_users
+                .revoke_session(state.pg_client.as_ref(), &token)
+                .await
+                .is_ok();
         }
     }
     let status = if revoked {
@@ -1811,6 +1868,8 @@ FwIDAQAB
             jwt_decoding_key: parse_jwt_public_key(jwt_public_pem.map(str::to_string)),
             jwt_issuer: DEFAULT_JWT_ISSUER.to_string(),
             portal: Some(fake_portal(FakePortal::default())),
+            store_origin: Some(STORE_ORIGIN.to_string()),
+            admin_users: super::admin_users::AdminUsersStore::new(true),
             default_tenant_id: DEFAULT_TENANT_ID.to_string(),
             allow_memory_orders: true,
             memory_orders: RwLock::new(HashMap::new()),
@@ -2785,5 +2844,624 @@ FwIDAQAB
                 "{path}"
             );
         }
+    }
+
+    async fn post_raw(
+        state: &Arc<AppState>,
+        path: &str,
+        headers: &str,
+        body: &str,
+    ) -> (u16, String) {
+        send_http(
+            state.clone(),
+            &format!(
+                "POST {} HTTP/1.1\r\nHost: localhost\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                path,
+                headers,
+                body.len(),
+                body
+            ),
+        )
+        .await
+    }
+
+    fn session_cookie_pair(response: &str) -> String {
+        header_value(response, "set-cookie: ")
+            .expect("set-cookie header")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn admin_users_require_admin_role_and_tenant_scope() {
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+        let admin = bearer("admin", "portal_admin", Some("admin@micelia.cl"));
+        let create =
+            r#"{"name":"Ana","email":"ana@micelia.cl","role":"employee","send_invitation":true}"#;
+        let (status, created) = call(&state, "POST", "/api/admin/users", &admin, create).await;
+        assert_eq!(status, 201);
+        assert_eq!(created["user"]["email"], "ana@micelia.cl");
+        assert_eq!(created["user"]["role"], "employee");
+        assert_eq!(created["user"]["active"], true);
+        assert_eq!(created["invitation_sent"], true);
+        assert!(created["user"].get("password").is_none());
+        assert!(created["user"].get("password_hash").is_none());
+        let user_id = created["user"]["id"].as_str().unwrap().to_string();
+
+        let (status, listing) = call(&state, "GET", "/api/admin/users", &admin, "").await;
+        assert_eq!(status, 200);
+        assert_eq!(listing["total"], 1);
+        assert_eq!(listing["users"][0]["email"], "ana@micelia.cl");
+
+        for (role, profile) in [
+            ("client", "employee"),
+            ("client", "technician"),
+            ("client", "monitoring"),
+            ("client", "client"),
+        ] {
+            let auth = bearer(role, profile, Some("otro@micelia.cl"));
+            assert_eq!(
+                call(&state, "GET", "/api/admin/users", &auth, "").await.0,
+                403,
+                "{profile} no lista usuarios"
+            );
+            assert_eq!(
+                call(&state, "POST", "/api/admin/users", &auth, create)
+                    .await
+                    .0,
+                403,
+                "{profile} no crea usuarios"
+            );
+            let patch = r#"{"active":false}"#;
+            assert_eq!(
+                call(
+                    &state,
+                    "PATCH",
+                    &format!("/api/admin/users/{user_id}"),
+                    &auth,
+                    patch
+                )
+                .await
+                .0,
+                403
+            );
+            let reset = r#"{"mode":"email"}"#;
+            assert_eq!(
+                call(
+                    &state,
+                    "POST",
+                    &format!("/api/admin/users/{user_id}/reset-password"),
+                    &auth,
+                    reset
+                )
+                .await
+                .0,
+                403
+            );
+        }
+
+        assert_eq!(call(&state, "GET", "/api/admin/users", "", "").await.0, 401);
+
+        let m2m_state = test_state(Some("m2m-secret"), Some(TEST_RSA_PUBLIC_PEM));
+        let machine = "X-API-Key: m2m-secret\r\nX-Tenant-Id: micelia\r\n";
+        assert_eq!(
+            call(&m2m_state, "GET", "/api/admin/users", machine, "")
+                .await
+                .0,
+            403
+        );
+
+        let other_admin = format!(
+            "Authorization: Bearer {}\r\n",
+            sign_test_jwt(&test_claims(
+                Some("laespiguita"),
+                "admin",
+                Some("portal_admin")
+            ))
+        );
+        let (status, other_list) = call(&state, "GET", "/api/admin/users", &other_admin, "").await;
+        assert_eq!(status, 200);
+        assert_eq!(other_list["total"], 0);
+        let patch = r#"{"active":false}"#;
+        assert_eq!(
+            call(
+                &state,
+                "PATCH",
+                &format!("/api/admin/users/{user_id}"),
+                &other_admin,
+                patch
+            )
+            .await
+            .0,
+            404
+        );
+        let crossed = format!("{admin}X-Tenant-Id: laespiguita\r\n");
+        assert_eq!(
+            call(&state, "GET", "/api/admin/users", &crossed, "")
+                .await
+                .0,
+            403
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_users_validate_dto_passwords_and_duplicate_email() {
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+        let admin = bearer("admin", "portal_admin", Some("admin@micelia.cl"));
+        let invite = r#"{"name":"  Ana Pérez  ","email":"  Ana@Micelia.CL ","role":"employee","send_invitation":true}"#;
+        let (status, created) = call(&state, "POST", "/api/admin/users", &admin, invite).await;
+        assert_eq!(status, 201);
+        assert_eq!(created["user"]["name"], "Ana Pérez");
+        assert_eq!(created["user"]["email"], "ana@micelia.cl");
+        assert_eq!(created["user"]["last_login_at"], serde_json::Value::Null);
+
+        let duplicate = r#"{"name":"Otra","email":"ANA@micelia.cl","role":"technician","send_invitation":true}"#;
+        let (status, body) = call(&state, "POST", "/api/admin/users", &admin, duplicate).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "email_conflict");
+
+        for (payload, expected_code) in [
+            (
+                r#"{"name":"Beto","email":"beto@micelia.cl","role":"technician","send_invitation":false,"password":"corta"}"#,
+                "weak_password",
+            ),
+            (
+                r#"{"name":"Beto","email":"beto@micelia.cl","role":"technician","send_invitation":false}"#,
+                "password_required",
+            ),
+            (
+                r#"{"name":"Beto","email":"beto@micelia.cl","role":"technician","send_invitation":true,"password":"clave-temporal-123"}"#,
+                "password_not_allowed",
+            ),
+            (
+                r#"{"name":"Beto","email":"beto@micelia.cl","role":"superadmin","send_invitation":true}"#,
+                "invalid_payload",
+            ),
+            (
+                r#"{"name":"Beto","email":"beto@micelia.cl","role":"technician","send_invitation":true,"tenant_id":"impacta"}"#,
+                "invalid_payload",
+            ),
+            (
+                r#"{"name":"Beto","email":"no-es-correo","role":"technician","send_invitation":true}"#,
+                "invalid_email",
+            ),
+        ] {
+            let (status, body) = call(&state, "POST", "/api/admin/users", &admin, payload).await;
+            assert_eq!(status, 400, "{payload}");
+            assert_eq!(body["error"], expected_code, "{payload}");
+        }
+
+        let temp = r#"{"name":"Beto","email":"beto@micelia.cl","role":"technician","send_invitation":false,"password":"clave-temporal-123"}"#;
+        let (status, created_temp) = call(&state, "POST", "/api/admin/users", &admin, temp).await;
+        assert_eq!(status, 201);
+        assert_eq!(created_temp["invitation_sent"], false);
+        let serialized = created_temp.to_string();
+        assert!(!serialized.contains("clave-temporal-123"));
+        assert!(!serialized.contains("password_hash"));
+
+        let (status, filtered) = call(
+            &state,
+            "GET",
+            "/api/admin/users?search=beto&role=technician&status=active",
+            &admin,
+            "",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["users"][0]["email"], "beto@micelia.cl");
+
+        let (status, empty) = call(
+            &state,
+            "GET",
+            "/api/admin/users?status=inactive",
+            &admin,
+            "",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(empty["total"], 0);
+
+        for (query, expected_code) in [
+            ("role=superadmin", "invalid_role"),
+            ("status=deleted", "invalid_status"),
+        ] {
+            let (status, body) = call(
+                &state,
+                "GET",
+                &format!("/api/admin/users?{query}"),
+                &admin,
+                "",
+            )
+            .await;
+            assert_eq!(status, 400);
+            assert_eq!(body["error"], expected_code);
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_users_protect_last_admin_and_reset_password() {
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+        let admin = bearer("admin", "portal_admin", Some("admin@micelia.cl"));
+        let first = r#"{"name":"Primera Admin","email":"admin1@micelia.cl","role":"admin","send_invitation":false,"password":"clave-admin-12345"}"#;
+        let (status, created) = call(&state, "POST", "/api/admin/users", &admin, first).await;
+        assert_eq!(status, 201);
+        let first_id = created["user"]["id"].as_str().unwrap().to_string();
+
+        let demote = r#"{"role":"employee"}"#;
+        let (status, body) = call(
+            &state,
+            "PATCH",
+            &format!("/api/admin/users/{first_id}"),
+            &admin,
+            demote,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "last_admin");
+        let deactivate = r#"{"active":false}"#;
+        let (status, body) = call(
+            &state,
+            "PATCH",
+            &format!("/api/admin/users/{first_id}"),
+            &admin,
+            deactivate,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "last_admin");
+
+        for (payload, expected_code) in [
+            ("{}", "no_changes"),
+            (r#"{"role":"root"}"#, "invalid_payload"),
+            (
+                r#"{"role":"employee","tenant_id":"impacta"}"#,
+                "invalid_payload",
+            ),
+        ] {
+            let (status, body) = call(
+                &state,
+                "PATCH",
+                &format!("/api/admin/users/{first_id}"),
+                &admin,
+                payload,
+            )
+            .await;
+            assert_eq!(status, 400, "{payload}");
+            assert_eq!(body["error"], expected_code, "{payload}");
+        }
+        assert_eq!(
+            call(&state, "PATCH", "/api/admin/users/999", &admin, demote)
+                .await
+                .0,
+            404
+        );
+        assert_eq!(
+            call(&state, "PATCH", "/api/admin/users/abc", &admin, demote)
+                .await
+                .0,
+            404
+        );
+
+        let second = r#"{"name":"Segunda Admin","email":"admin2@micelia.cl","role":"admin","send_invitation":true}"#;
+        let (status, created2) = call(&state, "POST", "/api/admin/users", &admin, second).await;
+        assert_eq!(status, 201);
+        let second_id = created2["user"]["id"].as_str().unwrap().to_string();
+
+        let (status, updated) = call(
+            &state,
+            "PATCH",
+            &format!("/api/admin/users/{first_id}"),
+            &admin,
+            demote,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(updated["user"]["role"], "employee");
+
+        // Ahora la segunda es la única admin activa.
+        for payload in [r#"{"active":false}"#, r#"{"role":"technician"}"#] {
+            let (status, body) = call(
+                &state,
+                "PATCH",
+                &format!("/api/admin/users/{second_id}"),
+                &admin,
+                payload,
+            )
+            .await;
+            assert_eq!(status, 409);
+            assert_eq!(body["error"], "last_admin");
+        }
+
+        let (status, updated) = call(
+            &state,
+            "PATCH",
+            &format!("/api/admin/users/{first_id}"),
+            &admin,
+            deactivate,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(updated["user"]["active"], false);
+
+        let weak_reset = r#"{"mode":"temporary","temporary_password":"corta"}"#;
+        let (status, body) = call(
+            &state,
+            "POST",
+            &format!("/api/admin/users/{first_id}/reset-password"),
+            &admin,
+            weak_reset,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "weak_password");
+
+        let temp_reset = r#"{"mode":"temporary","temporary_password":"nueva-clave-1234"}"#;
+        let (status, body) = call(
+            &state,
+            "POST",
+            &format!("/api/admin/users/{first_id}/reset-password"),
+            &admin,
+            temp_reset,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["user_id"], first_id);
+        assert_eq!(body["mode"], "temporary");
+        assert_eq!(body["status"], "updated");
+        assert!(!body.to_string().contains("nueva-clave-1234"));
+
+        let email_reset = r#"{"mode":"email"}"#;
+        let (status, body) = call(
+            &state,
+            "POST",
+            &format!("/api/admin/users/{first_id}/reset-password"),
+            &admin,
+            email_reset,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["mode"], "email");
+        assert_eq!(body["status"], "sent");
+        assert!(body.get("token").is_none());
+
+        for payload in [
+            r#"{"mode":"email","temporary_password":"x"}"#,
+            r#"{"mode":"sms"}"#,
+            r#"{"mode":"temporary"}"#,
+        ] {
+            let (status, _) = call(
+                &state,
+                "POST",
+                &format!("/api/admin/users/{first_id}/reset-password"),
+                &admin,
+                payload,
+            )
+            .await;
+            assert_eq!(status, 400, "{payload}");
+        }
+        assert_eq!(
+            call(
+                &state,
+                "POST",
+                "/api/admin/users/999/reset-password",
+                &admin,
+                email_reset
+            )
+            .await
+            .0,
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_local_login_creates_revocable_session_and_respects_roles() {
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+        let portal_admin = bearer("admin", "portal_admin", Some("admin@micelia.cl"));
+        let admin_user = r#"{"name":"Admin Local","email":"admin.local@micelia.cl","role":"admin","send_invitation":false,"password":"clave-admin-12345"}"#;
+        let (status, created_admin) = call(
+            &state,
+            "POST",
+            "/api/admin/users",
+            &portal_admin,
+            admin_user,
+        )
+        .await;
+        assert_eq!(status, 201);
+        let admin_id = created_admin["user"]["id"].as_str().unwrap().to_string();
+        let employee_user = r#"{"name":"Empleado Local","email":"empleado@micelia.cl","role":"employee","send_invitation":false,"password":"clave-empleado-123"}"#;
+        let (status, created_emp) = call(
+            &state,
+            "POST",
+            "/api/admin/users",
+            &portal_admin,
+            employee_user,
+        )
+        .await;
+        assert_eq!(status, 201);
+        let employee_id = created_emp["user"]["id"].as_str().unwrap().to_string();
+
+        let wrong_login = r#"{"email":"empleado@micelia.cl","password":"otra-clave-12345"}"#;
+        let (status, response) = post_raw(&state, "/api/admin/auth/login", "", wrong_login).await;
+        assert_eq!(status, 401);
+        assert!(response.contains("\"error\":\"invalid_credentials\""));
+        assert!(!response.to_ascii_lowercase().contains("set-cookie"));
+
+        let unknown_login = r#"{"email":"nadie@micelia.cl","password":"clave-empleado-123"}"#;
+        assert_eq!(
+            post_raw(&state, "/api/admin/auth/login", "", unknown_login)
+                .await
+                .0,
+            401
+        );
+
+        let employee_login = r#"{"email":"empleado@micelia.cl","password":"clave-empleado-123"}"#;
+        let (status, response) =
+            post_raw(&state, "/api/admin/auth/login", "", employee_login).await;
+        assert_eq!(status, 200);
+        assert!(!response.contains("clave-empleado-123"));
+        assert!(!response.contains("password_hash"));
+        let cookie_header = header_value(&response, "set-cookie: ").expect("cookie de sesión");
+        assert!(cookie_header.starts_with("__Host-micelia-session="));
+        for flag in [
+            "HttpOnly",
+            "Secure",
+            "SameSite=Lax",
+            "Path=/",
+            "Max-Age=43200",
+        ] {
+            assert!(cookie_header.contains(flag), "{flag}");
+        }
+        let employee_cookie = session_cookie_pair(&response);
+        let session_headers = format!("Cookie: {employee_cookie}\r\n");
+        let (status, session) = get_raw(&state, "/api/auth/session", &session_headers).await;
+        assert_eq!(status, 200);
+        assert!(session.contains(&format!("\"sub\":\"{employee_id}\"")));
+        assert!(session.contains("\"role\":\"client\""));
+        assert!(session.contains("\"profile\":\"employee\""));
+        assert!(session.contains("\"tenant_id\":\"micelia\""));
+
+        // Empleado autenticado no puede gestionar usuarios.
+        assert_eq!(
+            call(&state, "GET", "/api/admin/users", &session_headers, "")
+                .await
+                .0,
+            403
+        );
+
+        let admin_login = r#"{"email":"admin.local@micelia.cl","password":"clave-admin-12345"}"#;
+        let (status, response) = post_raw(&state, "/api/admin/auth/login", "", admin_login).await;
+        assert_eq!(status, 200);
+        let admin_cookie = session_cookie_pair(&response);
+        let admin_cookie_header = format!("Cookie: {admin_cookie}\r\n");
+        assert_eq!(
+            call(&state, "GET", "/api/admin/users", &admin_cookie_header, "")
+                .await
+                .0,
+            200
+        );
+
+        // Escrituras con cookie exigen Origin propio.
+        let create_payload = r#"{"name":"Nuevo","email":"nuevo@micelia.cl","role":"monitoring","send_invitation":true}"#;
+        assert_eq!(
+            call(
+                &state,
+                "POST",
+                "/api/admin/users",
+                &admin_cookie_header,
+                create_payload
+            )
+            .await
+            .0,
+            403
+        );
+        let with_origin = format!("{}Origin: {}\r\n", admin_cookie_header, STORE_ORIGIN);
+        assert_eq!(
+            call(
+                &state,
+                "POST",
+                "/api/admin/users",
+                &with_origin,
+                create_payload
+            )
+            .await
+            .0,
+            201
+        );
+
+        // Restablecer contraseña temporal revoca las sesiones locales.
+        let reset_payload = r#"{"mode":"temporary","temporary_password":"empleado-nueva-123"}"#;
+        let (status, _) = call(
+            &state,
+            "POST",
+            &format!("/api/admin/users/{employee_id}/reset-password"),
+            &portal_admin,
+            reset_payload,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            get_raw(&state, "/api/auth/session", &session_headers)
+                .await
+                .0,
+            401
+        );
+        let old_password_login =
+            r#"{"email":"empleado@micelia.cl","password":"clave-empleado-123"}"#;
+        assert_eq!(
+            post_raw(&state, "/api/admin/auth/login", "", old_password_login)
+                .await
+                .0,
+            401
+        );
+
+        // Cierre de sesión local con Origin propio.
+        assert_eq!(
+            call(
+                &state,
+                "POST",
+                "/api/auth/portal/logout",
+                &admin_cookie_header,
+                ""
+            )
+            .await
+            .0,
+            403
+        );
+        let (status, body) =
+            call(&state, "POST", "/api/auth/portal/logout", &with_origin, "").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["revoked"], true);
+        assert_eq!(
+            get_raw(&state, "/api/auth/session", &admin_cookie_header)
+                .await
+                .0,
+            401
+        );
+
+        let deactivate = r#"{"active":false}"#;
+        let (status, _) = call(
+            &state,
+            "PATCH",
+            &format!("/api/admin/users/{employee_id}"),
+            &portal_admin,
+            deactivate,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let new_password_login =
+            r#"{"email":"empleado@micelia.cl","password":"empleado-nueva-123"}"#;
+        assert_eq!(
+            post_raw(&state, "/api/admin/auth/login", "", new_password_login)
+                .await
+                .0,
+            401
+        );
+
+        // Admin local puede desactivarse si queda otra admin activa.
+        let second_admin = r#"{"name":"Admin Dos","email":"admin2.local@micelia.cl","role":"admin","send_invitation":true}"#;
+        assert_eq!(
+            call(
+                &state,
+                "POST",
+                "/api/admin/users",
+                &portal_admin,
+                second_admin
+            )
+            .await
+            .0,
+            201
+        );
+        let (status, _) = call(
+            &state,
+            "PATCH",
+            &format!("/api/admin/users/{admin_id}"),
+            &portal_admin,
+            deactivate,
+        )
+        .await;
+        assert_eq!(status, 200);
     }
 }
