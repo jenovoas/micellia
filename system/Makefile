@@ -1,10 +1,13 @@
-.PHONY: check test build build-image run-dashboard build-seo deploy-fenix
+.PHONY: check test test-dashboard build build-image run-dashboard build-seo deploy-fenix
 
 check:
 	PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo check
 
 test:
 	PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo test
+
+test-dashboard:
+	node dashboard/scripts/test-xss.mjs
 
 build:
 	PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo build --release

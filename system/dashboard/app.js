@@ -135,16 +135,28 @@ function updateSensors(data) {
 
 // Renderizar Historial de Logs
 function renderLogs() {
-    logViewport.innerHTML = "";
+    logViewport.replaceChildren();
     const list = currentTab === "obs" ? logsObs : logsSec;
     if (list.length === 0) {
-        logViewport.innerHTML = `<div class="log-line info"><span class="log-text">Sin registros.</span></div>`;
+        const div = document.createElement("div");
+        div.className = "log-line info";
+        const span = document.createElement("span");
+        span.className = "log-text";
+        span.textContent = "Sin registros.";
+        div.appendChild(span);
+        logViewport.appendChild(div);
         return;
     }
     list.forEach(item => {
         const div = document.createElement("div");
         div.className = `log-line ${item.type}`;
-        div.innerHTML = `<span class="log-time">[${escapeHtml(item.time)}]</span> <span class="log-text">${escapeHtml(item.text)}</span>`;
+        const timeSpan = document.createElement("span");
+        timeSpan.className = "log-time";
+        timeSpan.textContent = `[${item.time}]`;
+        const textSpan = document.createElement("span");
+        textSpan.className = "log-text";
+        textSpan.textContent = String(item.text ?? "");
+        div.append(timeSpan, document.createTextNode(" "), textSpan);
         logViewport.appendChild(div);
     });
     // Auto-scroll al fondo
@@ -291,7 +303,13 @@ async function initAuthenticatedSession() {
         const subtitle = document.querySelector(".subtitle");
         if (subtitle) {
             const label = currentAuthSession.email || currentAuthSession.sub;
-            subtitle.innerHTML = `Monitoreo en tiempo real bajo Protocolo Yatra S60 · Org: <strong>${currentAuthSession.tenant_id}</strong> · ${label} (${currentAuthSession.profile})`;
+            const tenant = document.createElement("strong");
+            tenant.textContent = String(currentAuthSession.tenant_id ?? "");
+            subtitle.replaceChildren(
+                document.createTextNode("Monitoreo en tiempo real bajo Protocolo Yatra S60 · Org: "),
+                tenant,
+                document.createTextNode(` · ${String(label ?? "")} (${String(currentAuthSession.profile ?? "")})`)
+            );
         }
 
         connectWebSocket();
@@ -470,34 +488,52 @@ btnMlForecast.addEventListener("click", (e) => { e.preventDefault(); switchView(
 if (btnDossier) btnDossier.addEventListener("click", (e) => { e.preventDefault(); switchView("dossier"); });
 if (btnUsers) btnUsers.addEventListener("click", (e) => { e.preventDefault(); switchView("users"); });
 
+function createMessageRow(colSpan, message, style = "") {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = colSpan;
+    cell.style.cssText = style;
+    cell.textContent = message;
+    row.appendChild(cell);
+    return row;
+}
+
+function createTableCell(text, style = "") {
+    const cell = document.createElement("td");
+    cell.style.cssText = style;
+    cell.textContent = String(text ?? "");
+    return cell;
+}
+
 // Identidad activa en el Panel (provista por /api/auth/session)
 window.loadAndRenderUsers = function() {
     const tableBody = document.getElementById("users-table-body");
     if (!tableBody) return;
 
     if (!currentAuthSession) {
-        tableBody.innerHTML = `<tr><td colspan="4" style="padding: 2rem; text-align: center; color: var(--text-muted);">No hay sesión autenticada.</td></tr>`;
+        tableBody.replaceChildren(createMessageRow(4, "No hay sesión autenticada.", "padding: 2rem; text-align: center; color: var(--text-muted);"));
         return;
     }
 
     const u = currentAuthSession;
-    tableBody.innerHTML = `
-        <tr style="border-bottom: 1px solid rgba(195,181,159,0.08);">
-            <td style="padding: 1rem; color: var(--text-primary); font-weight: 500;">${u.sub}</td>
-            <td style="padding: 1rem; color: var(--text-muted);">${u.email || "—"}</td>
-            <td style="padding: 1rem; color: var(--accent-gold); font-weight: 600;">${u.tenant_id}</td>
-            <td style="padding: 1rem;">
-                <span style="display: inline-block; padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.8rem; font-weight: 600; background: rgba(74,140,66,0.15); color: #81c784;">
-                    ${u.role} / ${u.profile}
-                </span>
-            </td>
-        </tr>
-    `;
-};
+    const row = document.createElement("tr");
+    row.style.cssText = "border-bottom: 1px solid rgba(195,181,159,0.08);";
 
-function escapeHtml(value) {
-    return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
+    const roleCell = document.createElement("td");
+    roleCell.style.cssText = "padding: 1rem;";
+    const roleBadge = document.createElement("span");
+    roleBadge.style.cssText = "display: inline-block; padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.8rem; font-weight: 600; background: rgba(74,140,66,0.15); color: #81c784;";
+    roleBadge.textContent = `${u.role} / ${u.profile}`;
+    roleCell.appendChild(roleBadge);
+
+    row.append(
+        createTableCell(u.sub, "padding: 1rem; color: var(--text-primary); font-weight: 500;"),
+        createTableCell(u.email || "—", "padding: 1rem; color: var(--text-muted);"),
+        createTableCell(u.tenant_id, "padding: 1rem; color: var(--accent-gold); font-weight: 600;"),
+        roleCell
+    );
+    tableBody.replaceChildren(row);
+};
 
 async function loadAdminOrders() {
     const tableBody = document.getElementById("admin-orders-table-body");
@@ -507,7 +543,11 @@ async function loadAdminOrders() {
             headers: buildOrdersAuthHeaders()
         });
         if (response.status === 401 || response.status === 403) {
-            tableBody.innerHTML = `<tr><td colspan="7" style="padding: 2rem; text-align: center; color: #f87171;">Sesión JWT RS256 requerida o sin acceso a la organización (${response.status}).</td></tr>`;
+            tableBody.replaceChildren(createMessageRow(
+                7,
+                `Sesión JWT RS256 requerida o sin acceso a la organización (${response.status}).`,
+                "padding: 2rem; text-align: center; color: #f87171;"
+            ));
             showAuthGate();
             return;
         }
@@ -517,44 +557,62 @@ async function loadAdminOrders() {
         const orders = await response.json();
         
         if (orders.length === 0) {
-            tableBody.innerHTML = `<tr><td colspan="7" style="padding: 2rem; text-align: center; color: var(--text-muted);">No hay pedidos registrados.</td></tr>`;
+            tableBody.replaceChildren(createMessageRow(
+                7,
+                "No hay pedidos registrados.",
+                "padding: 2rem; text-align: center; color: var(--text-muted);"
+            ));
             return;
         }
 
-        let html = "";
-        orders.forEach(order => {
+        const rows = orders.map(order => {
             const status = order.status || "Pendiente de pago";
-            
-            const selectHtml = `
-                <select onchange="changeOrderStatus(${order.id}, this.value)" style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 0.35rem 0.5rem; color: #fff; font-family: var(--font-sans); cursor: pointer;">
-                    <option value="Pendiente de pago" ${status === "Pendiente de pago" ? "selected" : ""}>Pendiente de pago</option>
-                    <option value="Procesando" ${status === "Procesando" ? "selected" : ""}>Procesando</option>
-                    <option value="Cosechando" ${status === "Cosechando" ? "selected" : ""}>Cosechando</option>
-                    <option value="En Reparto" ${status === "En Reparto" ? "selected" : ""}>En Reparto</option>
-                    <option value="Entregado" ${status === "Entregado" ? "selected" : ""}>Entregado</option>
-                </select>
-            `;
+            const row = document.createElement("tr");
+            row.style.cssText = "border-bottom: 1px solid rgba(255, 255, 255, 0.05); vertical-align: middle;";
 
-            html += `
-                <tr style="border-bottom: 1px solid rgba(255, 255, 255, 0.05); vertical-align: middle;">
-                    <td style="padding: 1.25rem 1rem;">#${order.id}</td>
-                    <td style="padding: 1.25rem 1rem; font-size: 0.8rem; color: var(--text-muted);">${new Date(order.timestamp).toLocaleDateString('es-CL')}</td>
-                    <td style="padding: 1.25rem 1rem;">
-                        <strong>${escapeHtml(order.customer_name)}</strong><br>
-                        <small style="color: var(--text-muted);">${escapeHtml(order.customer_email)}</small>
-                    </td>
-                    <td style="padding: 1.25rem 1rem; font-size: 0.85rem; color: var(--text-muted);">${escapeHtml(order.items)}</td>
-                    <td style="padding: 1.25rem 1rem; color: var(--accent-gold); font-weight: 600;">$${order.total_amount.toLocaleString("es-CL")}</td>
-                    <td style="padding: 1.25rem 1rem;">${selectHtml}</td>
-                    <td style="padding: 1.25rem 1rem; font-family: monospace; font-size: 0.75rem; color: var(--text-muted); word-break: break-all;">${order.signature}</td>
-                </tr>
-            `;
+            const customerCell = document.createElement("td");
+            customerCell.style.cssText = "padding: 1.25rem 1rem;";
+            const customerName = document.createElement("strong");
+            customerName.textContent = String(order.customer_name ?? "");
+            const customerEmail = document.createElement("small");
+            customerEmail.style.cssText = "color: var(--text-muted);";
+            customerEmail.textContent = String(order.customer_email ?? "");
+            customerCell.append(customerName, document.createElement("br"), customerEmail);
+
+            const selectCell = document.createElement("td");
+            selectCell.style.cssText = "padding: 1.25rem 1rem;";
+            const select = document.createElement("select");
+            select.style.cssText = "background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 0.35rem 0.5rem; color: #fff; font-family: var(--font-sans); cursor: pointer;";
+            ["Pendiente de pago", "Procesando", "Cosechando", "En Reparto", "Entregado"].forEach(optionValue => {
+                const option = document.createElement("option");
+                option.value = optionValue;
+                option.textContent = optionValue;
+                option.selected = status === optionValue;
+                select.appendChild(option);
+            });
+            select.addEventListener("change", () => changeOrderStatus(order.id, select.value));
+            selectCell.appendChild(select);
+
+            row.append(
+                createTableCell(`#${order.id}`, "padding: 1.25rem 1rem;"),
+                createTableCell(new Date(order.timestamp).toLocaleDateString('es-CL'), "padding: 1.25rem 1rem; font-size: 0.8rem; color: var(--text-muted);"),
+                customerCell,
+                createTableCell(order.items, "padding: 1.25rem 1rem; font-size: 0.85rem; color: var(--text-muted);"),
+                createTableCell(`$${order.total_amount.toLocaleString("es-CL")}`, "padding: 1.25rem 1rem; color: var(--accent-gold); font-weight: 600;"),
+                selectCell,
+                createTableCell(order.signature, "padding: 1.25rem 1rem; font-family: monospace; font-size: 0.75rem; color: var(--text-muted); word-break: break-all;")
+            );
+            return row;
         });
-        tableBody.innerHTML = html;
+        tableBody.replaceChildren(...rows);
 
     } catch (e) {
         console.error("Error cargando pedidos en admin:", e);
-        tableBody.innerHTML = `<tr><td colspan="7" style="padding: 2rem; text-align: center; color: red;">Error al conectar con la base de datos de Cortex.</td></tr>`;
+        tableBody.replaceChildren(createMessageRow(
+            7,
+            "Error al conectar con la base de datos de Cortex.",
+            "padding: 2rem; text-align: center; color: red;"
+        ));
     }
 }
 
@@ -673,12 +731,11 @@ function loadAndRenderTasks() {
     if (!tbody) return;
 
     if (tasks.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="6" style="padding: 1.5rem; text-align: center; color: var(--text-muted);">No hay tareas asignadas.</td></tr>`;
+        tbody.replaceChildren(createMessageRow(6, "No hay tareas asignadas.", "padding: 1.5rem; text-align: center; color: var(--text-muted);"));
         return;
     }
 
-    let html = "";
-    tasks.forEach(t => {
+    const rows = tasks.map(t => {
         const isOwnTask = (t.assignee.toLowerCase() === userEmail);
         const canEdit = isAdmin || isOwnTask;
 
@@ -686,45 +743,75 @@ function loadAndRenderTasks() {
         if (t.status === "Completada") statusClass += " green";
         else if (t.status === "Iniciada") statusClass += " yellow";
 
-        let selectStatus = "";
+        let statusControl;
         if (canEdit) {
-            selectStatus = `
-                <select onchange="updateTaskStatus(${t.id}, this.value)" style="background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 0.25rem 0.5rem; color: #fff; font-size: 0.8rem; cursor: pointer;">
-                    <option value="Pendiente" ${t.status === "Pendiente" ? "selected" : ""}>Pendiente</option>
-                    <option value="Iniciada" ${t.status === "Iniciada" ? "selected" : ""}>Iniciada</option>
-                    <option value="Completada" ${t.status === "Completada" ? "selected" : ""}>Completada</option>
-                </select>
-            `;
+            const select = document.createElement("select");
+            select.style.cssText = "background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 0.25rem 0.5rem; color: #fff; font-size: 0.8rem; cursor: pointer;";
+            ["Pendiente", "Iniciada", "Completada"].forEach(optionValue => {
+                const option = document.createElement("option");
+                option.value = optionValue;
+                option.textContent = optionValue;
+                option.selected = t.status === optionValue;
+                select.appendChild(option);
+            });
+            select.addEventListener("change", () => window.updateTaskStatus(t.id, select.value));
+            statusControl = select;
         } else {
-            selectStatus = `<span class="${statusClass}">${t.status}</span>`;
+            statusControl = document.createElement("span");
+            statusControl.className = statusClass;
+            statusControl.textContent = String(t.status ?? "");
         }
 
         // Acciones: los admins pueden reasignar o eliminar; los usuarios comunes solo pueden ver
-        let actionsHtml = "";
+        let actionControl;
         if (isAdmin) {
-            actionsHtml = `
-                <button onclick="deleteTask(${t.id})" class="btn btn-danger" style="padding: 0.25rem 0.5rem; font-size: 0.75rem; display: inline-flex; align-items: center; gap: 0.25rem;">
-                    <span class="material-symbols-outlined" style="font-size: 0.9rem;">delete</span> Borrar
-                </button>
-            `;
+            const button = document.createElement("button");
+            button.className = "btn btn-danger";
+            button.style.cssText = "padding: 0.25rem 0.5rem; font-size: 0.75rem; display: inline-flex; align-items: center; gap: 0.25rem;";
+            const icon = document.createElement("span");
+            icon.className = "material-symbols-outlined";
+            icon.style.cssText = "font-size: 0.9rem;";
+            icon.textContent = "delete";
+            button.append(icon, document.createTextNode(" Borrar"));
+            button.addEventListener("click", () => window.deleteTask(t.id));
+            actionControl = button;
         } else {
-            actionsHtml = `<span style="color: var(--text-muted); font-size: 0.75rem;">Solo lectura</span>`;
+            actionControl = document.createElement("span");
+            actionControl.style.cssText = "color: var(--text-muted); font-size: 0.75rem;";
+            actionControl.textContent = "Solo lectura";
         }
 
         const employeeName = EMPLOYEES.find(e => e.email === t.assignee)?.name || t.assignee;
+        const employeeCode = document.createElement("code");
+        employeeCode.textContent = String(employeeName ?? "");
 
-        html += `
-            <tr style="border-bottom: 1px solid rgba(255, 255, 255, 0.05); vertical-align: middle;">
-                <td style="padding: 0.75rem;">#${t.id}</td>
-                <td style="padding: 0.75rem; font-weight: 500; color: #fff;">${escapeHtml(t.desc)}</td>
-                <td style="padding: 0.75rem;"><code>${employeeName}</code></td>
-                <td style="padding: 0.75rem;"><span style="color: ${t.priority === 'Alta' ? 'var(--accent-red)' : t.priority === 'Media' ? 'var(--accent-gold)' : 'var(--text-muted)'}">${t.priority}</span></td>
-                <td style="padding: 0.75rem;">${selectStatus}</td>
-                <td style="padding: 0.75rem; text-align: right;">${actionsHtml}</td>
-            </tr>
-        `;
+        const priorityColor = t.priority === 'Alta' ? 'var(--accent-red)' : t.priority === 'Media' ? 'var(--accent-gold)' : 'var(--text-muted)';
+        const prioritySpan = document.createElement("span");
+        prioritySpan.style.color = priorityColor;
+        prioritySpan.textContent = String(t.priority ?? "");
+
+        const row = document.createElement("tr");
+        row.style.cssText = "border-bottom: 1px solid rgba(255, 255, 255, 0.05); vertical-align: middle;";
+
+        const idCell = createTableCell(`#${t.id}`, "padding: 0.75rem;");
+        const textCell = createTableCell(t.desc, "padding: 0.75rem; font-weight: 500; color: #fff;");
+        const employeeCell = document.createElement("td");
+        employeeCell.style.cssText = "padding: 0.75rem;";
+        employeeCell.appendChild(employeeCode);
+        const priorityCell = document.createElement("td");
+        priorityCell.style.cssText = "padding: 0.75rem;";
+        priorityCell.appendChild(prioritySpan);
+        const statusCell = document.createElement("td");
+        statusCell.style.cssText = "padding: 0.75rem;";
+        statusCell.appendChild(statusControl);
+        const actionsCell = document.createElement("td");
+        actionsCell.style.cssText = "padding: 0.75rem; text-align: right;";
+        actionsCell.appendChild(actionControl);
+
+        row.append(idCell, textCell, employeeCell, priorityCell, statusCell, actionsCell);
+        return row;
     });
-    tbody.innerHTML = html;
+    tbody.replaceChildren(...rows);
 }
 
 // Balanceador automático de carga: asigna la tarea al empleado con menos tareas pendientes
