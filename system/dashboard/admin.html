@@ -2,389 +2,580 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Micelia - Centro de Control y Telemetría</title>
-    <link rel="stylesheet" href="style.css">
-    <!-- Google Fonts & Material Symbols -->
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="Panel de administración de Micelia: pedidos, usuarios y accesos, monitoreo y ledger TruthSync.">
+    <meta name="theme-color" content="#102118">
+    <title>Administración · Micelia</title>
+    <link rel="icon" type="image/png" href="logo.png">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0" />
-    <link rel="icon" type="image/png" href="logo.png">
-    <script>
-        (function() {
-            if (window.self !== window.top) {
-                document.addEventListener("DOMContentLoaded", () => {
-                    document.body.classList.add("is-embedded");
-                });
-            }
-        })();
-    </script>
-    <style>
-        body.is-embedded .sidebar {
-            display: none !important;
-        }
-        body.is-embedded .main-content {
-            padding: 1.5rem !important;
-            max-height: 100vh !important;
-        }
-        body.is-embedded #wa-bot-widget {
-            display: none !important;
-        }
-    </style>
+    <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Outfit:wght@300;400;500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="admin.css">
 </head>
 <body>
-    <div class="app-container">
-        <!-- Sidebar de Navegación -->
-        <aside class="sidebar">
-            <div class="brand">
-                <img src="logo.png" class="brand-logo-img" alt="Micelia Logo">
-                <h2>MICELIA</h2>
-            </div>
-            <nav class="nav-menu">
-                <a href="#" class="nav-item active" id="btn-dashboard">
-                    <span class="icon material-symbols-outlined">dashboard</span>
-                    Panel General
-                </a>
-                <a href="#" class="nav-item" id="btn-deliveries">
-                    <span class="icon material-symbols-outlined">local_shipping</span>
-                    Gestión de Despachos
-                </a>
-                <a href="#" class="nav-item" id="btn-tasks">
-                    <span class="icon material-symbols-outlined">assignment_ind</span>
-                    Asignaciones y Tareas
-                </a>
-                <a href="#" class="nav-item" id="btn-ml-forecast">
-                    <span class="icon material-symbols-outlined">neurology</span>
-                    Predicciones (ML)
-                </a>
-                <a href="#" class="nav-item" id="btn-users">
-                    <span class="icon material-symbols-outlined">group</span>
-                    Gestión de Usuarios
-                </a>
-                <a href="#" class="nav-item" id="btn-dossier">
-                    <span class="icon material-symbols-outlined">description</span>
-                    Dossier Técnico
-                </a>
-            </nav>
-            <div class="sidebar-footer" style="display: flex; flex-direction: column; gap: 1rem;">
-                <div class="status-indicator-container">
-                    <span class="pulse-dot green"></span>
-                    <span class="status-text">Cortex Online (v1.0)</span>
+    <a class="skip-link" href="#contenido">Saltar al contenido principal</a>
+
+    <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+        <symbol id="icon-resumen" viewBox="0 0 24 24">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+            <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+            <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+        </symbol>
+        <symbol id="icon-pedidos" viewBox="0 0 24 24">
+            <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z"></path>
+            <path d="M4 7.5 12 12l8-4.5"></path>
+            <path d="M12 12v9"></path>
+        </symbol>
+        <symbol id="icon-usuarios" viewBox="0 0 24 24">
+            <circle cx="9" cy="8" r="3.5"></circle>
+            <path d="M2.5 20c.6-3.5 3.1-5.5 6.5-5.5s5.9 2 6.5 5.5"></path>
+            <path d="M16 5.2a3.4 3.4 0 0 1 0 6.6"></path>
+            <path d="M17.5 14.8c2.2.6 3.6 2.3 4 5.2"></path>
+        </symbol>
+        <symbol id="icon-monitoreo" viewBox="0 0 24 24">
+            <path d="M3 12h4l2.5-6 4 12 2.5-6h5"></path>
+        </symbol>
+        <symbol id="icon-ledger" viewBox="0 0 24 24">
+            <path d="M12 3 4.5 6v5.5c0 4.4 3 8.2 7.5 9.5 4.5-1.3 7.5-5.1 7.5-9.5V6z"></path>
+            <path d="m8.8 12 2.2 2.2 4.2-4.4"></path>
+        </symbol>
+        <symbol id="icon-logout" viewBox="0 0 24 24">
+            <path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5"></path>
+            <path d="M15 8l4 4-4 4"></path>
+            <path d="M19 12H9"></path>
+        </symbol>
+        <symbol id="icon-menu" viewBox="0 0 24 24">
+            <path d="M4 7h16"></path>
+            <path d="M4 12h16"></path>
+            <path d="M4 17h16"></path>
+        </symbol>
+        <symbol id="icon-close" viewBox="0 0 24 24">
+            <path d="m6 6 12 12"></path>
+            <path d="M18 6 6 18"></path>
+        </symbol>
+        <symbol id="icon-refresh" viewBox="0 0 24 24">
+            <path d="M20 11a8 8 0 0 0-14.6-4.2L4 9"></path>
+            <path d="M4 4v5h5"></path>
+            <path d="M4 13a8 8 0 0 0 14.6 4.2L20 15"></path>
+            <path d="M20 20v-5h-5"></path>
+        </symbol>
+        <symbol id="icon-plus" viewBox="0 0 24 24">
+            <path d="M12 5v14"></path>
+            <path d="M5 12h14"></path>
+        </symbol>
+        <symbol id="icon-edit" viewBox="0 0 24 24">
+            <path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17z"></path>
+            <path d="m13.5 6.5 3 3"></path>
+        </symbol>
+        <symbol id="icon-key" viewBox="0 0 24 24">
+            <circle cx="8" cy="15" r="4"></circle>
+            <path d="m11 12 8-8"></path>
+            <path d="m16 7 2 2"></path>
+            <path d="m14 9 2 2"></path>
+        </symbol>
+        <symbol id="icon-alert" viewBox="0 0 24 24">
+            <path d="M12 4 3 20h18z"></path>
+            <path d="M12 10v4"></path>
+            <path d="M12 17h.01"></path>
+        </symbol>
+        <symbol id="icon-check" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="9"></circle>
+            <path d="m8 12 2.7 2.7L16 9"></path>
+        </symbol>
+        <symbol id="icon-lock" viewBox="0 0 24 24">
+            <rect x="5" y="10" width="14" height="10" rx="2"></rect>
+            <path d="M8 10V7a4 4 0 0 1 8 0v3"></path>
+        </symbol>
+        <symbol id="icon-user-plus" viewBox="0 0 24 24">
+            <circle cx="9" cy="8" r="3.5"></circle>
+            <path d="M2.5 20c.6-3.5 3.1-5.5 6.5-5.5 1.5 0 2.9.4 4 1.1"></path>
+            <path d="M18 12v6"></path>
+            <path d="M15 15h6"></path>
+        </symbol>
+    </svg>
+
+    <div id="session-check" class="boot-screen" role="status" aria-live="polite">
+        <img src="logo.png" alt="" width="56" height="56" class="brand__logo">
+        <p class="boot-screen__brand">MICELIA <span>Administración</span></p>
+        <span class="spinner" aria-hidden="true"></span>
+        <p>Verificando tu sesión…</p>
+    </div>
+
+    <div id="auth-screen" class="auth-screen" hidden>
+        <section class="auth-card" aria-labelledby="auth-title">
+            <a class="brand brand--auth" href="index.html">
+                <img src="logo.png" alt="" width="44" height="44" class="brand__logo">
+                <span class="brand__text">
+                    <span class="brand__name">MICELIA</span>
+                    <span class="brand__sub">Administración</span>
+                </span>
+                <span class="visually-hidden">— Volver a la tienda</span>
+            </a>
+            <h1 id="auth-title">Acceso del equipo</h1>
+            <p class="auth-intro">Ingresa con una cuenta autorizada para administrar pedidos, usuarios y el monitoreo de tu organización.</p>
+
+            <div id="auth-gate-error" class="alert alert--danger" role="alert" hidden></div>
+
+            <a id="portal-login-link" class="btn btn--primary btn--block" href="/api/auth/portal/start">
+                <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-lock"></use></svg>
+                <span>Ingresar con cuenta del portal</span>
+            </a>
+            <p class="field-hint">Se usa la sesión segura del portal de PinguinoSeguro. La cookie de sesión es HttpOnly y no se guarda en este navegador.</p>
+
+            <div class="auth-divider"><span>Ingreso propio de administración</span></div>
+
+            <form id="staff-login-form" class="form-stack" novalidate>
+                <div class="field">
+                    <label for="staff-email">Correo electrónico</label>
+                    <input id="staff-email" name="email" type="email" autocomplete="username" inputmode="email" required aria-describedby="staff-email-error">
+                    <p id="staff-email-error" class="field-error" hidden></p>
                 </div>
-                <button id="btn-logout" class="btn btn-secondary" style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 0.5rem; padding: 0.6rem; font-size: 0.85rem; border: 1px solid rgba(195,181,159,0.3); background: rgba(0,0,0,0.2); color: var(--accent-gold); border-radius: 10px; cursor: pointer; transition: all 0.3s ease;">
-                    <span class="material-symbols-outlined" style="font-size: 1.1rem;">logout</span>
-                    Cerrar Sesión
+                <div class="field">
+                    <label for="staff-password">Contraseña</label>
+                    <input id="staff-password" name="password" type="password" autocomplete="current-password" required aria-describedby="staff-password-error staff-login-hint">
+                    <p id="staff-password-error" class="field-error" hidden></p>
+                </div>
+                <p id="staff-login-hint" class="field-hint">El ingreso propio de administración quedará activo cuando PIN-123 despliegue el backend de usuarios. Mientras tanto, responde el servidor o usa tu cuenta del portal.</p>
+                <div id="staff-login-error" class="alert alert--danger" role="alert" hidden></div>
+                <button id="staff-login-submit" class="btn btn--secondary btn--block" type="submit">Ingresar al panel</button>
+            </form>
+
+            <div class="auth-links">
+                <a href="index.html">Volver a la tienda</a>
+                <button id="retry-session-button" class="btn-link" type="button">Volver a verificar sesión</button>
+            </div>
+        </section>
+    </div>
+
+    <div id="admin-shell" class="app-shell" hidden>
+        <div id="nav-scrim" class="nav-scrim" hidden></div>
+
+        <aside id="admin-sidebar" class="sidebar" aria-label="Navegación del panel">
+            <a class="brand brand--sidebar" href="#resumen" aria-label="Micelia Administración, ir al resumen">
+                <img src="logo.png" alt="" width="42" height="42" class="brand__logo">
+                <span class="brand__text">
+                    <span class="brand__name">MICELIA</span>
+                    <span class="brand__sub">Administración</span>
+                </span>
+            </a>
+
+            <nav class="nav" aria-labelledby="nav-section-label">
+                <p id="nav-section-label" class="nav__label">Espacio de trabajo</p>
+                <ul class="nav__list">
+                    <li>
+                        <a class="nav__link" href="#resumen" data-view-link="resumen">
+                            <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-resumen"></use></svg>
+                            <span>Resumen</span>
+                        </a>
+                    </li>
+                    <li>
+                        <a class="nav__link" href="#pedidos" data-view-link="pedidos">
+                            <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-pedidos"></use></svg>
+                            <span>Pedidos</span>
+                        </a>
+                    </li>
+                    <li>
+                        <a class="nav__link" href="#usuarios" data-view-link="usuarios">
+                            <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-usuarios"></use></svg>
+                            <span>Usuarios y accesos</span>
+                        </a>
+                    </li>
+                    <li>
+                        <a class="nav__link" href="#monitoreo" data-view-link="monitoreo">
+                            <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-monitoreo"></use></svg>
+                            <span>Monitoreo</span>
+                        </a>
+                    </li>
+                    <li>
+                        <a class="nav__link" href="#ledger" data-view-link="ledger">
+                            <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-ledger"></use></svg>
+                            <span>Ledger TruthSync</span>
+                        </a>
+                    </li>
+                </ul>
+            </nav>
+
+            <div class="sidebar__footer">
+                <div class="session-card">
+                    <span id="session-avatar" class="session-card__avatar" aria-hidden="true">·</span>
+                    <div class="session-card__info">
+                        <p id="session-name" class="session-card__name">Sesión activa</p>
+                        <p id="session-meta" class="session-card__meta">Cargando datos…</p>
+                    </div>
+                </div>
+                <button id="logout-button" class="btn btn--ghost-dark btn--block" type="button">
+                    <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-logout"></use></svg>
+                    <span>Cerrar sesión</span>
                 </button>
             </div>
         </aside>
 
-        <!-- Contenido Principal -->
-        <main class="main-content">
-            <!-- Encabezado -->
-            <header class="content-header">
-                <div>
-                    <h1>Cámara de cultivo</h1>
-                    <p class="subtitle">Monitoreo en tiempo real bajo Protocolo Yatra S60</p>
+        <div class="workspace">
+            <header class="topbar">
+                <div class="topbar__left">
+                    <button id="mobile-menu-toggle" class="icon-btn topbar__menu" type="button" aria-label="Abrir menú de navegación" aria-controls="admin-sidebar" aria-expanded="false">
+                        <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-menu"></use></svg>
+                    </button>
+                    <span class="topbar__brand">Micelia<span class="topbar__brand-sep" aria-hidden="true"> · </span><span class="topbar__brand-long">Administración</span></span>
                 </div>
-                <div class="header-actions">
-                    <div class="manual-badge">Modo: Trazabilidad Digital</div>
+                <div class="topbar__right">
+                    <span id="topbar-tenant" class="chip chip--dark" hidden></span>
+                    <span class="chip chip--status"><span class="status-dot" aria-hidden="true"></span> Sesión activa</span>
                 </div>
             </header>
 
-            <!-- Dashboard Grid -->
-            <div class="dashboard-grid" id="view-dashboard">
-                <!-- Tarjeta de Estado Lógico -->
-                <div class="glass-card state-card">
-                    <h3>Estado de Cámara</h3>
-                    <div class="state-badge-container">
-                        <span class="state-badge" id="current-state-badge">Sin datos</span>
-                    </div>
-                    <p class="state-description" id="state-desc">
-                        Sin datos de la cámara todavía.
-                    </p>
-                    
-                    <div class="state-timeline">
-                        <div class="timeline-step">Preparación</div>
-                        <div class="timeline-step">Incubación</div>
-                        <div class="timeline-step">Inducción</div>
-                        <div class="timeline-step">Fructificación</div>
-                        <div class="timeline-step">Cosecha</div>
-                        <div class="timeline-step">Sanitización</div>
-                    </div>
-
-                    <div class="action-buttons-group">
-                        <button class="btn btn-primary" id="btn-next-state">Iniciar en Preparación</button>
-                        <button class="btn btn-danger" id="btn-trigger-alert">Declarar Contaminación (MIP)</button>
-                    </div>
+            <div id="logout-failure" class="logout-failure alert alert--danger" role="alert" hidden>
+                <div class="logout-failure__copy">
+                    <strong>Cierre de sesión pendiente</strong>
+                    <span id="logout-failure-detail"></span>
                 </div>
-
-                <!-- Telemetría Yatra S60 (En tiempo real con Gauges) -->
-                <div class="glass-card telemetry-card">
-                    <h3>Telemetría Sexagesimal (S60)</h3>
-                    
-                    <div class="gauges-grid">
-                        <!-- Gauge Temperatura -->
-                        <div class="gauge-container">
-                            <div class="gauge-ring-wrapper">
-                                <svg class="gauge-svg" viewBox="0 0 100 100">
-                                    <circle class="gauge-track" cx="50" cy="50" r="42"></circle>
-                                    <circle class="gauge-value" cx="50" cy="50" r="42" id="temp-gauge-circle"></circle>
-                                </svg>
-                                <div class="gauge-center-text">
-                                    <span class="sensor-value-float" id="temp-float">Sin datos</span>
-                                    <span class="sensor-label">Temp</span>
-                                </div>
-                            </div>
-                            <div class="sensor-s60-box">
-                                <span class="s60-value" id="temp-s60">Sin datos</span>
-                                <small class="s60-sub">Precisión Yatra</small>
-                            </div>
-                        </div>
-
-                        <!-- Gauge Humedad -->
-                        <div class="gauge-container">
-                            <div class="gauge-ring-wrapper">
-                                <svg class="gauge-svg" viewBox="0 0 100 100">
-                                    <circle class="gauge-track" cx="50" cy="50" r="42"></circle>
-                                    <circle class="gauge-value" cx="50" cy="50" r="42" id="hum-gauge-circle"></circle>
-                                </svg>
-                                <div class="gauge-center-text">
-                                    <span class="sensor-value-float" id="hum-float">Sin datos</span>
-                                    <span class="sensor-label">Humedad</span>
-                                </div>
-                            </div>
-                            <div class="sensor-s60-box">
-                                <span class="s60-value" id="hum-s60">Sin datos</span>
-                                <small class="s60-sub">Filtros HEPA</small>
-                            </div>
-                        </div>
-
-                        <!-- Gauge CO2 -->
-                        <div class="gauge-container">
-                            <div class="gauge-ring-wrapper">
-                                <svg class="gauge-svg" viewBox="0 0 100 100">
-                                    <circle class="gauge-track" cx="50" cy="50" r="42"></circle>
-                                    <circle class="gauge-value" cx="50" cy="50" r="42" id="co2-gauge-circle"></circle>
-                                </svg>
-                                <div class="gauge-center-text">
-                                    <span class="sensor-value-float" id="co2-float">Sin datos</span>
-                                    <span class="sensor-label">CO₂</span>
-                                </div>
-                            </div>
-                            <div class="sensor-s60-box">
-                                <span class="s60-value" id="co2-s60">Sin datos</span>
-                                <small class="s60-sub">Gases HEPA</small>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Dual-Lane Logging Dashboard -->
-                <div class="glass-card logs-card">
-                    <div class="logs-header">
-                        <h3>Bitácora del Sistema (Dual Lane)</h3>
-                        <div class="tab-buttons">
-                            <button class="tab-btn active" id="tab-obs">Observabilidad</button>
-                            <button class="tab-btn" id="tab-sec">Seguridad (eBPF)</button>
-                        </div>
-                    </div>
-                    
-                    <div class="log-viewport" id="log-viewport">
-                        <!-- Logs cargados dinámicamente -->
-                    </div>
-                </div>
-            </div>
-
-            <!-- Vista Gestión de Despachos -->
-            <div class="glass-card" id="view-deliveries" style="display: none; padding: 2.5rem; margin-top: 2rem; border-radius: 20px;">
-                <h3 style="font-family: var(--font-display); font-size: 1.4rem; margin-bottom: 0.5rem;">Gestión y Seguimiento de Despachos</h3>
-                <p style="color: var(--text-muted); font-size: 0.9rem; margin-bottom: 2rem;">Actualiza el estado de las entregas y certifica la cadena de custodia alimentaria firmando de forma inmutable en el ledger TruthSync.</p>
-                <div class="table-container" style="overflow-x: auto; border-radius: 12px; border: 1px solid rgba(255,255,255,0.05); background: rgba(0,0,0,0.15);">
-                    <table class="orders-table" style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.9rem; min-width: 800px;">
-                        <thead>
-                            <tr style="border-bottom: 1px solid rgba(255, 255, 255, 0.08); color: var(--accent-gold); font-family: var(--font-display);">
-                                <th style="padding: 1.25rem 1rem;">ID</th>
-                                <th style="padding: 1.25rem 1rem;">Fecha</th>
-                                <th style="padding: 1.25rem 1rem;">Cliente</th>
-                                <th style="padding: 1.25rem 1rem;">Detalle del Pedido</th>
-                                <th style="padding: 1.25rem 1rem;">Monto</th>
-                                <th style="padding: 1.25rem 1rem;">Estado</th>
-                                <th style="padding: 1.25rem 1rem;">Firma (TruthSync)</th>
-                            </tr>
-                        </thead>
-                        <tbody id="admin-orders-table-body">
-                            <!-- Carga dinámica -->
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-
-            <!-- Vista Predicciones ML -->
-            <div class="glass-card" id="view-ml-forecast" style="display: none; padding: 2.5rem; margin-top: 2rem; border-radius: 20px;">
-                <h3 style="font-family: var(--font-display); font-size: 1.4rem; margin-bottom: 0.5rem;">Predicciones de Ventas</h3>
-                <p style="color: var(--text-muted); font-size: 0.9rem;">No hay datos de ventas para proyectar.</p>
-            </div>
-
-            <!-- Vista Asignaciones Laborales y Tareas -->
-            <div class="glass-card" id="view-tasks" style="display: none; padding: 2.5rem; margin-top: 2rem; border-radius: 20px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 1rem;">
-                    <div>
-                        <h3 style="font-family: var(--font-display); font-size: 1.4rem; margin-bottom: 0.5rem; color: #fff;">Asignaciones Laborales y Carga Automática</h3>
-                        <p style="color: var(--text-muted); font-size: 0.9rem;">Gestión de pendientes, turnos y balanceo automático de carga laboral para el equipo.</p>
-                    </div>
-                    <!-- Botón de asignación automática (Solo para Admin) -->
-                    <button id="btn-auto-assign" class="btn btn-primary" style="display: none; display: flex; align-items: center; gap: 0.5rem;">
-                        <span class="material-symbols-outlined" style="font-size: 1.1rem;">smart_toy</span>
-                        Balancear Carga Automáticamente
+                <div class="logout-failure__actions">
+                    <button id="retry-logout-button" class="btn btn--secondary btn--small" type="button" data-action="retry-logout">
+                        <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"></use></svg>
+                        <span>Reintentar cierre</span>
                     </button>
+                    <button class="btn btn--ghost btn--small" type="button" data-action="dismiss-logout-failure">Ocultar aviso</button>
                 </div>
+            </div>
 
-                <!-- Grid de Empleados y Cargas -->
-                <div class="employees-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1.5rem; margin-bottom: 2.5rem;">
-                    <!-- Maria Angélica -->
-                    <div class="glass-card employee-card" style="padding: 1.5rem; border: 1px solid rgba(195,181,159,0.2); border-radius: 16px; background: rgba(0,0,0,0.2);">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-                            <h4 style="color: var(--accent-gold); margin: 0; font-size: 1.1rem;">Maria Angélica</h4>
-                            <span style="font-size: 0.75rem; background: rgba(195,181,159,0.2); color: var(--accent-gold); padding: 0.25rem 0.5rem; border-radius: 12px; font-weight: 600;">Admin</span>
+            <main id="contenido" class="main-content" tabindex="-1">
+                <section id="view-resumen" class="view" data-view="resumen" aria-labelledby="title-resumen">
+                    <header class="view-head">
+                        <div>
+                            <h1 id="title-resumen">Resumen operativo</h1>
+                            <p class="view-sub">Estado actual de tu organización según las respuestas reales de los servicios de Micelia.</p>
                         </div>
-                        <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;">Correo: <code>maria.angelica@micelia.cl</code></p>
-                        <div style="font-size: 0.85rem; margin-bottom: 0.5rem;">Carga Laboral: <strong id="load-maria">0 tareas</strong></div>
-                        <div class="progress-bar-container" style="background: rgba(255,255,255,0.05); height: 8px; border-radius: 4px; overflow: hidden; margin-top: 0.5rem;">
-                            <div id="progress-maria" style="height: 100%; width: 0%; background: var(--accent-green); transition: width 0.3s ease;"></div>
-                        </div>
-                    </div>
-                    
-                    <!-- Cristian Novoa -->
-                    <div class="glass-card employee-card" style="padding: 1.5rem; border: 1px solid rgba(195,181,159,0.2); border-radius: 16px; background: rgba(0,0,0,0.2);">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-                            <h4 style="color: var(--accent-gold); margin: 0; font-size: 1.1rem;">Cristian Novoa</h4>
-                            <span style="font-size: 0.75rem; background: rgba(255,255,255,0.05); color: #fff; padding: 0.25rem 0.5rem; border-radius: 12px;">Operaciones</span>
-                        </div>
-                        <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;">Correo: <code>cristian.novoa@micelia.cl</code></p>
-                        <div style="font-size: 0.85rem; margin-bottom: 0.5rem;">Carga Laboral: <strong id="load-cristian">0 tareas</strong></div>
-                        <div class="progress-bar-container" style="background: rgba(255,255,255,0.05); height: 8px; border-radius: 4px; overflow: hidden; margin-top: 0.5rem;">
-                            <div id="progress-cristian" style="height: 100%; width: 0%; background: var(--accent-green); transition: width 0.3s ease;"></div>
-                        </div>
-                    </div>
+                        <button id="refresh-overview-btn" class="btn btn--secondary" type="button">
+                            <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"></use></svg>
+                            <span>Actualizar</span>
+                        </button>
+                    </header>
+                    <div id="overview-content" class="stack"></div>
+                </section>
 
-                    <!-- Jaime Novoa -->
-                    <div class="glass-card employee-card" style="padding: 1.5rem; border: 1px solid rgba(195,181,159,0.2); border-radius: 16px; background: rgba(0,0,0,0.2);">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-                            <h4 style="color: var(--accent-gold); margin: 0; font-size: 1.1rem;">Jaime Novoa</h4>
-                            <span style="font-size: 0.75rem; background: rgba(255,255,255,0.05); color: #fff; padding: 0.25rem 0.5rem; border-radius: 12px;">Operaciones</span>
+                <section id="view-pedidos" class="view" data-view="pedidos" aria-labelledby="title-pedidos" hidden>
+                    <header class="view-head">
+                        <div>
+                            <h1 id="title-pedidos">Pedidos</h1>
+                            <p class="view-sub">Pedidos reales de la organización. Cada cambio de estado se firma en el ledger TruthSync.</p>
                         </div>
-                        <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;">Correo: <code>jaime.novoa@micelia.cl</code></p>
-                        <div style="font-size: 0.85rem; margin-bottom: 0.5rem;">Carga Laboral: <strong id="load-jaime">0 tareas</strong></div>
-                        <div class="progress-bar-container" style="background: rgba(255,255,255,0.05); height: 8px; border-radius: 4px; overflow: hidden; margin-top: 0.5rem;">
-                            <div id="progress-jaime" style="height: 100%; width: 0%; background: var(--accent-green); transition: width 0.3s ease;"></div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Sección de Tareas -->
-                <div style="display: grid; grid-template-columns: 1fr; gap: 2rem;">
-                    <!-- Formulario Crear Tareas (Solo para Admin) -->
-                    <div id="admin-task-creation-panel" class="glass-card" style="padding: 1.5rem; border: 1px solid rgba(255,255,255,0.05); border-radius: 16px; display: none;">
-                        <h4 style="margin-top: 0; margin-bottom: 1rem; font-family: var(--font-display); color: var(--accent-gold);">Asignar Nueva Tarea Manual</h4>
-                        <form id="task-creation-form" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; align-items: end;">
-                            <div>
-                                <label style="display: block; font-size: 0.8rem; color: var(--text-muted); margin-bottom: 0.25rem;">Descripción</label>
-                                <input type="text" id="task-desc-input" placeholder="Ej: Sanitizar Cámara 001" required style="width: 100%; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; padding: 0.6rem; color: #fff;">
+                        <button id="refresh-orders-btn" class="btn btn--secondary" type="button">
+                            <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"></use></svg>
+                            <span>Actualizar</span>
+                        </button>
+                    </header>
+                    <div class="card">
+                        <form id="orders-filter-form" class="filter-bar" role="search" aria-label="Filtrar pedidos" novalidate>
+                            <div class="field-inline">
+                                <label for="orders-search">Buscar pedido</label>
+                                <input id="orders-search" type="search" placeholder="Cliente, correo o #pedido" autocomplete="off">
                             </div>
-                            <div>
-                                <label style="display: block; font-size: 0.8rem; color: var(--text-muted); margin-bottom: 0.25rem;">Asignado A</label>
-                                <select id="task-assignee-select" style="width: 100%; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; padding: 0.6rem; color: #fff; cursor: pointer;">
-                                    <option value="auto">Asignación Automática (Balanceador)</option>
-                                    <option value="maria.angelica@micelia.cl">Maria Angélica</option>
-                                    <option value="cristian.novoa@micelia.cl">Cristian Novoa</option>
-                                    <option value="jaime.novoa@micelia.cl">Jaime Novoa</option>
+                            <div class="field-inline">
+                                <label for="orders-status-filter">Estado</label>
+                                <select id="orders-status-filter">
+                                    <option value="">Todos</option>
+                                    <option value="Pendiente de pago">Pendiente de pago</option>
+                                    <option value="Procesando">Procesando</option>
+                                    <option value="Cosechando">Cosechando</option>
+                                    <option value="En Reparto">En Reparto</option>
+                                    <option value="Entregado">Entregado</option>
                                 </select>
                             </div>
-                            <div>
-                                <label style="display: block; font-size: 0.8rem; color: var(--text-muted); margin-bottom: 0.25rem;">Prioridad</label>
-                                <select id="task-priority-select" style="width: 100%; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; padding: 0.6rem; color: #fff; cursor: pointer;">
-                                    <option value="Baja">Baja</option>
-                                    <option value="Media" selected>Media</option>
-                                    <option value="Alta">Alta</option>
-                                </select>
-                            </div>
-                            <button type="submit" class="btn btn-primary" style="padding: 0.6rem 1.2rem;">Crear Tarea</button>
+                            <button class="btn btn--secondary" type="submit">Filtrar</button>
+                            <button id="orders-clear-filters" class="btn btn--text" type="button">Limpiar</button>
                         </form>
+                        <p id="orders-summary" class="summary-line" aria-live="polite"></p>
+                        <div id="orders-content" aria-live="polite"></div>
                     </div>
+                </section>
 
-                    <!-- Tabla/Lista de Pendientes -->
-                    <div class="glass-card" style="padding: 1.5rem; border: 1px solid rgba(255,255,255,0.05); border-radius: 16px;">
-                        <h4 style="margin-top: 0; margin-bottom: 1.5rem; font-family: var(--font-display); color: var(--accent-gold);">Lista de Tareas Pendientes y Asignaciones</h4>
-                        <div style="overflow-x: auto;">
-                            <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.85rem; min-width: 600px;">
-                                <thead>
-                                    <tr style="border-bottom: 1px solid rgba(255,255,255,0.1); color: var(--accent-gold);">
-                                        <th style="padding: 0.75rem;">ID</th>
-                                        <th style="padding: 0.75rem;">Tarea</th>
-                                        <th style="padding: 0.75rem;">Asignado A</th>
-                                        <th style="padding: 0.75rem;">Prioridad</th>
-                                        <th style="padding: 0.75rem;">Estado</th>
-                                        <th style="padding: 0.75rem; text-align: right;">Acciones</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="tasks-table-body">
-                                    <!-- Tareas cargadas dinámicamente -->
-                                </tbody>
-                            </table>
+                <section id="view-usuarios" class="view" data-view="usuarios" aria-labelledby="title-usuarios" hidden>
+                    <header class="view-head">
+                        <div>
+                            <h1 id="title-usuarios">Usuarios y accesos</h1>
+                            <p class="view-sub">Administra las cuentas del equipo, sus roles y el acceso al panel para esta organización.</p>
                         </div>
+                        <button id="btn-new-user" class="btn btn--primary" type="button" hidden>
+                            <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-user-plus"></use></svg>
+                            <span>Nuevo usuario</span>
+                        </button>
+                    </header>
+                    <div class="card">
+                        <form id="users-filter-form" class="filter-bar" role="search" aria-label="Filtrar usuarios" novalidate>
+                            <div class="field-inline">
+                                <label for="users-search">Buscar usuario</label>
+                                <input id="users-search" type="search" placeholder="Nombre o correo" autocomplete="off">
+                            </div>
+                            <div class="field-inline">
+                                <label for="users-role-filter">Rol</label>
+                                <select id="users-role-filter">
+                                    <option value="">Todos los roles</option>
+                                    <option value="admin">Administración</option>
+                                    <option value="employee">Operaciones</option>
+                                    <option value="technician">Técnico</option>
+                                    <option value="monitoring">Monitoreo</option>
+                                </select>
+                            </div>
+                            <div class="field-inline">
+                                <label for="users-status-filter">Estado</label>
+                                <select id="users-status-filter">
+                                    <option value="">Todos</option>
+                                    <option value="active">Activos</option>
+                                    <option value="inactive">Inactivos</option>
+                                </select>
+                            </div>
+                            <button class="btn btn--secondary" type="submit">Filtrar</button>
+                            <button id="users-clear-filters" class="btn btn--text" type="button">Limpiar</button>
+                        </form>
+                        <p id="users-summary" class="summary-line" aria-live="polite"></p>
+                        <div id="users-content" aria-live="polite"></div>
                     </div>
-                </div>
-            </div>
+                </section>
 
-            <!-- Vista Dossier Técnico (Protegido por login / admin) -->
-            <div class="glass-card" id="view-dossier" style="display: none; padding: 2.5rem; margin-top: 2rem; border-radius: 20px; height: calc(100vh - 12rem); overflow: hidden;">
-                <iframe src="dossier.html" style="width: 100%; height: 100%; border: none; border-radius: 12px; background: transparent;"></iframe>
-            </div>
+                <section id="view-monitoreo" class="view" data-view="monitoreo" aria-labelledby="title-monitoreo" hidden>
+                    <header class="view-head">
+                        <div>
+                            <h1 id="title-monitoreo">Monitoreo de cámara</h1>
+                            <p class="view-sub">Telemetría en tiempo real del protocolo Yatra S60. Sin lecturas hasta que Cortex envíe datos.</p>
+                        </div>
+                        <span id="ws-status" class="badge badge--neutral">Sin conexión</span>
+                    </header>
 
-            <!-- Vista Gestión de Usuarios (Identidad Centralizada) -->
-            <div class="glass-card" id="view-users" style="display: none; padding: 2.5rem; margin-top: 2rem; border-radius: 20px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 2rem; flex-wrap: wrap; gap: 1rem;">
-                    <div>
-                        <h2 style="font-family: 'Space Grotesk', sans-serif; font-size: 1.8rem; font-weight: 600; color: var(--accent-gold); margin-bottom: 0.5rem;">Identidad y Organización (Portal SSO)</h2>
-                        <p style="color: var(--text-muted); font-size: 0.9rem;">Las identidades, roles y membresías por organización (<code>portal_tenants</code>) se administran centralizadamente en <strong>pinguinoseguro.cl</strong> mediante JWT RS256.</p>
+                    <div class="monitor-grid">
+                        <article class="card state-panel" aria-labelledby="state-title">
+                            <h2 id="state-title">Estado de la cámara</h2>
+                            <p class="state-panel__badge-row"><span id="current-state-badge" class="badge badge--neutral">Sin datos</span></p>
+                            <p id="state-desc" class="text-muted">Sin datos de la cámara todavía.</p>
+                            <ol class="timeline" aria-label="Etapas del ciclo de cultivo">
+                                <li class="timeline-step">Preparación</li>
+                                <li class="timeline-step">Incubación</li>
+                                <li class="timeline-step">Inducción</li>
+                                <li class="timeline-step">Fructificación</li>
+                                <li class="timeline-step">Cosecha</li>
+                                <li class="timeline-step">Sanitización</li>
+                            </ol>
+                            <div class="button-row">
+                                <button id="btn-next-state" class="btn btn--primary" type="button">Iniciar en Preparación</button>
+                                <button id="btn-trigger-alert" class="btn btn--danger" type="button">Declarar contaminación (MIP)</button>
+                            </div>
+                        </article>
+
+                        <article class="card telemetry-panel" aria-labelledby="telemetry-title">
+                            <h2 id="telemetry-title">Telemetría S60</h2>
+                            <div class="gauges-grid">
+                                <div class="gauge">
+                                    <div class="gauge__ring">
+                                        <svg class="gauge__svg" viewBox="0 0 100 100" aria-hidden="true" focusable="false">
+                                            <circle class="gauge__track" cx="50" cy="50" r="42"></circle>
+                                            <circle class="gauge__value" cx="50" cy="50" r="42" id="temp-gauge-circle"></circle>
+                                        </svg>
+                                        <div class="gauge__center">
+                                            <span class="gauge__reading" id="temp-float">Sin datos</span>
+                                            <span class="gauge__label">Temperatura</span>
+                                        </div>
+                                    </div>
+                                    <p class="gauge__range">Ideal 18–22 °C</p>
+                                    <p class="gauge__s60" id="temp-s60">Sin datos</p>
+                                </div>
+                                <div class="gauge">
+                                    <div class="gauge__ring">
+                                        <svg class="gauge__svg" viewBox="0 0 100 100" aria-hidden="true" focusable="false">
+                                            <circle class="gauge__track" cx="50" cy="50" r="42"></circle>
+                                            <circle class="gauge__value" cx="50" cy="50" r="42" id="hum-gauge-circle"></circle>
+                                        </svg>
+                                        <div class="gauge__center">
+                                            <span class="gauge__reading" id="hum-float">Sin datos</span>
+                                            <span class="gauge__label">Humedad</span>
+                                        </div>
+                                    </div>
+                                    <p class="gauge__range">Ideal 85–95 %</p>
+                                    <p class="gauge__s60" id="hum-s60">Sin datos</p>
+                                </div>
+                                <div class="gauge">
+                                    <div class="gauge__ring">
+                                        <svg class="gauge__svg" viewBox="0 0 100 100" aria-hidden="true" focusable="false">
+                                            <circle class="gauge__track" cx="50" cy="50" r="42"></circle>
+                                            <circle class="gauge__value" cx="50" cy="50" r="42" id="co2-gauge-circle"></circle>
+                                        </svg>
+                                        <div class="gauge__center">
+                                            <span class="gauge__reading" id="co2-float">Sin datos</span>
+                                            <span class="gauge__label">CO₂</span>
+                                        </div>
+                                    </div>
+                                    <p class="gauge__range">Ideal &lt; 900 ppm</p>
+                                    <p class="gauge__s60" id="co2-s60">Sin datos</p>
+                                </div>
+                            </div>
+                        </article>
+
+                        <article class="card logs-panel" aria-labelledby="logs-title">
+                            <div class="logs-head">
+                                <h2 id="logs-title">Bitácora de la sesión</h2>
+                                <div class="tab-buttons" role="tablist" aria-label="Tipo de bitácora">
+                                    <button id="tab-obs" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="log-viewport">Observabilidad</button>
+                                    <button id="tab-sec" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="log-viewport" tabindex="-1">Seguridad</button>
+                                </div>
+                            </div>
+                            <div id="log-viewport" class="log-viewport" role="log" aria-live="polite" aria-label="Eventos de la sesión"></div>
+                        </article>
                     </div>
-                    <a href="https://pinguinoseguro.cl/portal" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="text-decoration: none; padding: 0.65rem 1.25rem;">Administrar en Portal</a>
-                </div>
-                
-                <div class="table-container" style="overflow-x: auto; background: rgba(0,0,0,0.2); border-radius: 12px; border: 1px solid rgba(195,181,159,0.12);">
-                    <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.9rem;">
-                        <thead>
-                            <tr style="border-bottom: 1px solid rgba(195,181,159,0.2); color: var(--accent-gold);">
-                                <th style="padding: 1rem;">Usuario / Subject</th>
-                                <th style="padding: 1rem;">Correo Electrónico</th>
-                                <th style="padding: 1rem;">Organización (tenant_id)</th>
-                                <th style="padding: 1rem;">Rol / Perfil</th>
-                            </tr>
-                        </thead>
-                        <tbody id="users-table-body">
-                            <!-- Sesión activa cargada desde /api/auth/session -->
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </main>
-    </div>
+                </section>
 
-    <!-- Gate de Autenticación RS256 / Portal SSO -->
-    <div id="auth-gate-modal" style="display: none; position: fixed; inset: 0; background: rgba(6, 17, 11, 0.92); backdrop-filter: blur(8px); z-index: 9999; align-items: center; justify-content: center; padding: 1.5rem;">
-        <div class="glass-card" style="max-width: 460px; width: 100%; padding: 2rem; border: 1px solid rgba(195,181,159,0.35); border-radius: 18px;">
-            <h2 style="color: var(--accent-gold); margin-top: 0; font-family: var(--font-display);">Autenticación Requerida</h2>
-            <p style="color: var(--text-muted); font-size: 0.92rem; line-height: 1.5;">
-                El panel es para el personal de Micelia. Ingresa con tu cuenta del portal de PinguinoSeguro.
-            </p>
-            <div style="display: flex; flex-direction: column; gap: 0.75rem; margin: 1.25rem 0;">
-                <a href="/api/auth/portal/start" class="btn btn-primary" style="text-align: center; text-decoration: none; padding: 0.75rem 1rem;">Ingresar (personal)</a>
-                <a href="index.html" class="btn btn-secondary" style="text-align: center; text-decoration: none; padding: 0.65rem 1rem;">Ir a Tienda</a>
-                <p id="auth-gate-error" style="display: none; color: #f87171; font-size: 0.85rem; margin: 0;"></p>
-            </div>
+                <section id="view-ledger" class="view" data-view="ledger" aria-labelledby="title-ledger" hidden>
+                    <header class="view-head">
+                        <div>
+                            <h1 id="title-ledger">Ledger TruthSync</h1>
+                            <p class="view-sub">Integridad de la cadena SHA-256 de pedidos y despachos de la organización.</p>
+                        </div>
+                        <button id="refresh-ledger-btn" class="btn btn--secondary" type="button">
+                            <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"></use></svg>
+                            <span>Verificar de nuevo</span>
+                        </button>
+                    </header>
+                    <div id="ledger-content" class="stack" aria-live="polite"></div>
+                </section>
+            </main>
         </div>
     </div>
-    <script src="app.js?v=4"></script>
+
+    <dialog id="user-modal" class="modal" aria-labelledby="user-modal-title">
+        <form id="create-user-form" class="modal__form" novalidate>
+            <header class="modal__head">
+                <div>
+                    <h2 id="user-modal-title">Nuevo usuario</h2>
+                    <p class="modal__sub">Crea una cuenta para el equipo y define su rol de acceso.</p>
+                </div>
+                <button type="button" class="icon-btn" data-close-dialog aria-label="Cerrar ventana de nuevo usuario">
+                    <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-close"></use></svg>
+                </button>
+            </header>
+            <div class="modal__body">
+                <div id="create-user-alert" class="alert alert--danger" role="alert" hidden></div>
+                <div class="field">
+                    <label for="create-user-name">Nombre completo</label>
+                    <input id="create-user-name" name="name" type="text" autocomplete="off" required maxlength="120" aria-describedby="create-user-name-error">
+                    <p id="create-user-name-error" class="field-error" hidden></p>
+                </div>
+                <div class="field">
+                    <label for="create-user-email">Correo electrónico</label>
+                    <input id="create-user-email" name="email" type="email" autocomplete="off" inputmode="email" required aria-describedby="create-user-email-error">
+                    <p id="create-user-email-error" class="field-error" hidden></p>
+                </div>
+                <div class="field">
+                    <label for="create-user-role">Rol</label>
+                    <select id="create-user-role" name="role" required aria-describedby="create-user-role-error">
+                        <option value="employee">Operaciones</option>
+                        <option value="technician">Técnico</option>
+                        <option value="monitoring">Monitoreo</option>
+                        <option value="admin">Administración</option>
+                    </select>
+                    <p id="create-user-role-error" class="field-error" hidden></p>
+                </div>
+                <fieldset class="fieldset">
+                    <legend>Forma de acceso inicial</legend>
+                    <label class="radio-row">
+                        <input type="radio" name="create-access-mode" value="invitation" checked>
+                        <span><strong>Enviar invitación por correo</strong><small>El usuario define su contraseña desde el enlace.</small></span>
+                    </label>
+                    <label class="radio-row">
+                        <input type="radio" name="create-access-mode" value="temporary">
+                        <span><strong>Definir contraseña temporal</strong><small>Se comparte por un canal seguro y se cambia al ingresar.</small></span>
+                    </label>
+                </fieldset>
+                <div id="create-password-field" class="field" hidden>
+                    <label for="create-user-password">Contraseña temporal</label>
+                    <input id="create-user-password" name="password" type="password" autocomplete="new-password" minlength="12" aria-describedby="create-user-password-hint create-user-password-error">
+                    <p id="create-user-password-hint" class="field-hint">Mínimo 12 caracteres. No se mostrará nuevamente.</p>
+                    <p id="create-user-password-error" class="field-error" hidden></p>
+                </div>
+            </div>
+            <footer class="modal__foot">
+                <button type="button" class="btn btn--ghost" data-close-dialog>Cancelar</button>
+                <button id="create-user-submit" type="submit" class="btn btn--primary">Crear usuario</button>
+            </footer>
+        </form>
+    </dialog>
+
+    <dialog id="edit-user-modal" class="modal" aria-labelledby="edit-user-title">
+        <form id="edit-user-form" class="modal__form" novalidate>
+            <header class="modal__head">
+                <div>
+                    <h2 id="edit-user-title">Editar usuario</h2>
+                    <p id="edit-user-email" class="modal__sub"></p>
+                </div>
+                <button type="button" class="icon-btn" data-close-dialog aria-label="Cerrar ventana de edición de usuario">
+                    <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-close"></use></svg>
+                </button>
+            </header>
+            <div class="modal__body">
+                <input id="edit-user-id" type="hidden">
+                <div id="edit-user-alert" class="alert alert--danger" role="alert" hidden></div>
+                <div class="field">
+                    <label for="edit-user-role">Rol</label>
+                    <select id="edit-user-role" name="role" required aria-describedby="edit-user-role-error">
+                        <option value="employee">Operaciones</option>
+                        <option value="technician">Técnico</option>
+                        <option value="monitoring">Monitoreo</option>
+                        <option value="admin">Administración</option>
+                    </select>
+                    <p id="edit-user-role-error" class="field-error" hidden></p>
+                </div>
+                <div class="field">
+                    <label class="checkbox-row" for="edit-user-active">
+                        <input id="edit-user-active" name="active" type="checkbox">
+                        <span><strong>Cuenta activa</strong><small>Al desactivarla, la persona pierde el acceso al panel.</small></span>
+                    </label>
+                </div>
+            </div>
+            <footer class="modal__foot">
+                <button type="button" class="btn btn--ghost" data-close-dialog>Cancelar</button>
+                <button id="edit-user-submit" type="submit" class="btn btn--primary">Guardar cambios</button>
+            </footer>
+        </form>
+    </dialog>
+
+    <dialog id="reset-password-modal" class="modal" aria-labelledby="reset-password-title">
+        <form id="reset-password-form" class="modal__form" novalidate>
+            <header class="modal__head">
+                <div>
+                    <h2 id="reset-password-title">Restablecer contraseña</h2>
+                    <p id="reset-user-email" class="modal__sub"></p>
+                </div>
+                <button type="button" class="icon-btn" data-close-dialog aria-label="Cerrar ventana de restablecimiento de contraseña">
+                    <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-close"></use></svg>
+                </button>
+            </header>
+            <div class="modal__body">
+                <input id="reset-user-id" type="hidden">
+                <div id="reset-password-alert" class="alert alert--danger" role="alert" hidden></div>
+                <fieldset class="fieldset">
+                    <legend>Método de restablecimiento</legend>
+                    <label class="radio-row">
+                        <input type="radio" name="reset-mode" value="email" checked>
+                        <span><strong>Enviar enlace por correo</strong><small>El usuario recibe un enlace para crear una contraseña nueva.</small></span>
+                    </label>
+                    <label class="radio-row">
+                        <input type="radio" name="reset-mode" value="temporary">
+                        <span><strong>Definir contraseña temporal</strong><small>Establécela ahora y compártela por un canal seguro.</small></span>
+                    </label>
+                </fieldset>
+                <div id="reset-password-field" class="field" hidden>
+                    <label for="reset-password-value">Contraseña temporal</label>
+                    <input id="reset-password-value" name="temporary_password" type="password" autocomplete="new-password" minlength="12" aria-describedby="reset-password-hint reset-password-value-error">
+                    <p id="reset-password-hint" class="field-hint">Mínimo 12 caracteres. No se mostrará nuevamente.</p>
+                    <p id="reset-password-value-error" class="field-error" hidden></p>
+                </div>
+            </div>
+            <footer class="modal__foot">
+                <button type="button" class="btn btn--ghost" data-close-dialog>Cancelar</button>
+                <button id="reset-password-submit" type="submit" class="btn btn--primary">Enviar restablecimiento</button>
+            </footer>
+        </form>
+    </dialog>
+
+    <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
+
+    <script src="admin.js" defer></script>
 </body>
 </html>
