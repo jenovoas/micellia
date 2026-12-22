@@ -116,12 +116,20 @@ export class AdminApi {
   }
 
   async logout(): Promise<void> {
-    await requestJson<unknown>({
+    const raw = await requestJson<unknown>({
       fetchImpl: this.fetchImpl,
       url: this.endpoint(PORTAL_LOGOUT_URL),
       method: "POST",
       credentials: this.credentials,
     });
+    if (
+      raw &&
+      typeof raw === "object" &&
+      !Array.isArray(raw) &&
+      (raw as Record<string, unknown>).revoked === false
+    ) {
+      throw new ApiError(503, "El portal no confirmó la revocación de la sesión.", "server", "logout_not_revoked");
+    }
   }
 
   async getOrders(signal?: AbortSignal): Promise<Order[]> {

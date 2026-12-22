@@ -86,4 +86,13 @@ describe("AdminApi", () => {
         expect(fake.calls[0]?.method).toBe("POST");
         expect(fake.calls[0]?.url).toBe("/api/auth/portal/logout");
     });
+
+    it("trata revoked=false como fallo de logout", async () => {
+        const fake = createFakeFetch(() => jsonResponse({ revoked: false }));
+        const api = new AdminApi({ fetchImpl: fake.fetchImpl });
+        const error = await api.logout().catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(ApiError);
+        expect((error as ApiError).status).toBe(503);
+        expect((error as ApiError).code).toBe("logout_not_revoked");
+    });
 });

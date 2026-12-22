@@ -348,12 +348,15 @@
       });
     }
     async logout() {
-      await requestJson({
+      const raw = await requestJson({
         fetchImpl: this.fetchImpl,
         url: this.endpoint(PORTAL_LOGOUT_URL),
         method: "POST",
         credentials: this.credentials
       });
+      if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.revoked === false) {
+        throw new ApiError(503, "El portal no confirmó la revocación de la sesión.", "server", "logout_not_revoked");
+      }
     }
     async getOrders(signal) {
       const raw = await requestJson({
@@ -1316,15 +1319,22 @@
       }
       return `No se pudo iniciar sesión: ${errorMessage(error)}`;
     }
-    async handleLogout() {
-      const button = this.el("logout-button");
-      button.disabled = true;
-      let logoutFailed = false;
-      try {
-        await this.api.logout();
-      } catch (error) {
-        if (!(error instanceof ApiError && error.status === 401)) logoutFailed = true;
-      }
+    setLogoutControlsDisabled(disabled) {
+      this.el("logout-button").disabled = disabled;
+      const retry = this.doc.getElementById("retry-logout-button");
+      if (retry) retry.disabled = disabled;
+    }
+    showLogoutFailure(message) {
+      this.el("logout-failure-detail").textContent = message;
+      setHidden(this.el("logout-failure"), false);
+    }
+    hideLogoutFailure() {
+      const banner = this.doc.getElementById("logout-failure");
+      if (!banner) return;
+      this.el("logout-failure-detail").textContent = "";
+      setHidden(banner, true);
+    }
+    finishLocalLogout() {
       this.authCheckToken++;
       this.ordersRequestId++;
       this.truthRequestId++;
@@ -1333,12 +1343,52 @@
       this.stopRealtime();
       this.closeOpenDialogs();
       this.resetDataState();
-      this.setAuthView("unauthenticated");
-      this.showToast(
-        logoutFailed ? "Se cerró la sesión en este navegador, pero el portal no confirmó la revocación." : "Sesión cerrada.",
-        logoutFailed ? "error" : "info"
-      );
-      button.disabled = false;
+    }
+    async handleLogout() {
+      const button = this.el("logout-button");
+      if (button.disabled) return;
+      this.setLogoutControlsDisabled(true);
+      try {
+        let logoutError = null;
+        try {
+          await this.api.logout();
+        } catch (error) {
+          logoutError = error;
+        }
+        if (logoutError === null) {
+          this.finishLocalLogout();
+          this.setAuthView("unauthenticated");
+          this.showToast("Sesión cerrada.", "info");
+          return;
+        }
+        let sessionState = "unknown";
+        try {
+          const session = await this.api.getSession();
+          this.session = session;
+          this.applySession(session);
+          sessionState = "active";
+        } catch (error) {
+          if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+            sessionState = "inactive";
+          } else {
+            sessionState = "unknown";
+          }
+        }
+        if (sessionState === "inactive") {
+          this.finishLocalLogout();
+          this.setAuthView(
+            "unauthenticated",
+            "Tu sesión ya no está activa en el servidor. Ingresa nuevamente."
+          );
+          return;
+        }
+        const reason = _AdminApp.errorDetail(logoutError);
+        this.showLogoutFailure(
+          sessionState === "active" ? `No se pudo cerrar la sesión (${reason}). La cookie de sesión sigue activa en este navegador; reintenta el cierre antes de dejar el equipo.` : `No se pudo cerrar la sesión (${reason}) ni confirmar su estado con el servidor. La sesión local se mantiene; reintenta el cierre.`
+        );
+      } finally {
+        this.setLogoutControlsDisabled(false);
+      }
     }
     handleUnauthorized(error) {
       if (error instanceof ApiError && error.status === 401) {
@@ -1783,6 +1833,10 @@
         this.openEditDialog(target.dataset.userId ?? "");
       } else if (action === "reset-user-password") {
         this.openResetDialog(target.dataset.userId ?? "");
+      } else if (action === "retry-logout") {
+        await this.handleLogout();
+      } else if (action === "dismiss-logout-failure") {
+        this.hideLogoutFailure();
       }
     }
     findUser(userId) {
@@ -2164,18 +2218,13 @@
         const customer = typeof data.customer_name === "string" && data.customer_name.trim() ? data.customer_name : "Cliente";
         const total = typeof data.total_amount === "number" ? ` (${formatAmount(data.total_amount)})` : "";
         this.addLog("obs", "info", `Pedido de ${customer}${total} firmado en TruthSync.`);
-        if (this.activeView === "pedidos") {
-          void this.loadOrders(true);
-        } else if (this.activeView === "resumen") {
-          void this.loadOrders(true);
-          void this.loadTruthSync(true);
-        }
+        this.invalidateOrderCachesAfterRealtimeEvent();
         this.renderMonitoring();
         return;
       }
       if (data.type === "order_status_update") {
-        if (this.activeView === "pedidos") void this.loadOrders(true);
-        else if (this.activeView === "resumen") void this.loadOrders(true);
+        this.invalidateOrderCachesAfterRealtimeEvent();
+        this.renderMonitoring();
         return;
       }
       if (data.cell_id !== void 0 && data.cell_id !== null && data.cell_id !== "") {
@@ -2192,6 +2241,25 @@
     }
     chamberStateName(key) {
       return CHAMBER_STATES[key]?.name ?? key;
+    }
+    /**
+     * Un pedido nuevo o un cambio de estado invalida pedidos y ledger aunque
+     * la vista activa sea otra; si el operador vuelve a Pedidos/Resumen/Ledger
+     * se consulta el servidor en lugar de servir la caché anterior.
+     */
+    invalidateOrderCachesAfterRealtimeEvent() {
+      this.ordersRequestId++;
+      this.truthRequestId++;
+      this.ordersState = { status: "idle" };
+      this.truthState = { status: "idle" };
+      if (this.activeView === "pedidos") {
+        void this.loadOrders();
+      } else if (this.activeView === "resumen") {
+        void this.loadOrders();
+        void this.loadTruthSync();
+      } else if (this.activeView === "ledger") {
+        void this.loadTruthSync();
+      }
     }
     updateSensors(data) {
       this.updateSensor(
@@ -2371,6 +2439,7 @@
       clear(this.el("toast-region"));
       this.el("topbar-tenant").textContent = "";
       setHidden(this.el("topbar-tenant"), true);
+      this.hideLogoutFailure();
       for (const [floatId, s60Id, circleId] of [
         ["temp-float", "temp-s60", "temp-gauge-circle"],
         ["hum-float", "hum-s60", "hum-gauge-circle"],

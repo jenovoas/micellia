@@ -118,5 +118,75 @@ describe("Acceso y guard de sesión", () => {
         expect(hidden(document.getElementById("auth-screen"))).toBe(false);
         expect(document.getElementById("overview-content")?.childElementCount).toBe(0);
         expect(document.querySelectorAll("#toast-region .toast")).toHaveLength(1);
+        expect(document.getElementById("logout-failure")?.hidden).toBe(true);
+    });
+
+    it("mantiene la sesión, informa el fallo y permite reintentar si el logout no se confirma", async () => {
+        let logoutAttempts = 0;
+        let failLogout = true;
+        const fake = createFakeFetch((call) => {
+            if (call.url === "/api/auth/portal/logout") {
+                logoutAttempts += 1;
+                return failLogout
+                    ? jsonResponse({ message: "Portal no disponible" }, 503)
+                    : jsonResponse({ revoked: true });
+            }
+            return defaultHandler()(call);
+        });
+        await startApp(fake);
+        expect(hidden(document.getElementById("admin-shell"))).toBe(false);
+
+        (document.getElementById("logout-button") as HTMLButtonElement).click();
+        await flush();
+
+        const failure = document.getElementById("logout-failure") as HTMLElement;
+        expect(hidden(failure)).toBe(false);
+        expect(document.getElementById("logout-failure-detail")?.textContent).toContain("No se pudo cerrar la sesión");
+        expect(document.getElementById("logout-failure-detail")?.textContent).toContain("sigue activa");
+        expect(hidden(document.getElementById("admin-shell"))).toBe(false);
+        expect(hidden(document.getElementById("auth-screen"))).toBe(true);
+        expect(document.getElementById("session-name")?.textContent).toBe(testSession.email);
+        expect((document.getElementById("logout-button") as HTMLButtonElement).disabled).toBe(false);
+        expect(document.querySelectorAll("#toast-region .toast--success")).toHaveLength(0);
+        expect(
+            fake.calls.filter((call) => call.url === "/api/auth/session").length,
+        ).toBeGreaterThanOrEqual(2);
+        expect(document.getElementById("overview-content")?.childElementCount).toBeGreaterThan(0);
+
+        failLogout = false;
+        (document.getElementById("retry-logout-button") as HTMLButtonElement).click();
+        await flush();
+
+        expect(logoutAttempts).toBe(2);
+        expect(hidden(document.getElementById("logout-failure"))).toBe(true);
+        expect(hidden(document.getElementById("admin-shell"))).toBe(true);
+        expect(hidden(document.getElementById("auth-screen"))).toBe(false);
+        expect(document.querySelector("#toast-region")?.textContent).toContain("Sesión cerrada.");
+    });
+
+    it("pide un nuevo ingreso si el fallo de logout coincide con una sesión ya revocada", async () => {
+        let sessionCalls = 0;
+        const fake = createFakeFetch((call) => {
+            if (call.url === "/api/auth/session") {
+                sessionCalls += 1;
+                return sessionCalls === 1 ? jsonResponse(testSession) : jsonResponse({ message: "Sesión cerrada" }, 401);
+            }
+            if (call.url === "/api/auth/portal/logout") {
+                return jsonResponse({ message: "Portal caído" }, 503);
+            }
+            return defaultHandler()(call);
+        });
+        await startApp(fake);
+        expect(hidden(document.getElementById("admin-shell"))).toBe(false);
+
+        (document.getElementById("logout-button") as HTMLButtonElement).click();
+        await flush();
+
+        expect(sessionCalls).toBeGreaterThanOrEqual(2);
+        expect(hidden(document.getElementById("admin-shell"))).toBe(true);
+        expect(hidden(document.getElementById("auth-screen"))).toBe(false);
+        expect(document.getElementById("auth-gate-error")?.textContent).toContain("ya no está activa");
+        expect(document.getElementById("logout-failure")?.hidden).toBe(true);
+        expect(document.querySelector("#toast-region")?.textContent ?? "").not.toContain("Sesión cerrada.");
     });
 });

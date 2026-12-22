@@ -648,6 +648,35 @@ a {
     min-width: 0;
 }
 
+.logout-failure {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.75rem 1rem;
+    margin: 1rem clamp(1rem, 2.6vw, 2.5rem) 0;
+    box-shadow: var(--shadow-card);
+}
+
+.logout-failure__copy {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    min-width: 0;
+    font-size: 0.9rem;
+    line-height: 1.5;
+}
+
+.logout-failure__copy strong {
+    font-weight: 600;
+}
+
+.logout-failure__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
 .view {
     display: flex;
     flex-direction: column;
@@ -2197,6 +2226,18 @@ select {
 
     .main-content {
         padding: 1.1rem 0.85rem 2rem;
+    }
+
+    .logout-failure {
+        margin: 0.85rem 0.85rem 0;
+    }
+
+    .logout-failure__actions {
+        width: 100%;
+    }
+
+    .logout-failure__actions .btn {
+        flex: 1 1 auto;
     }
 
     .view-head {

@@ -195,6 +195,9 @@ export function defaultHandler(overrides: {
                       latest_order_signature: null,
                   });
         }
+        if (path === "/api/auth/portal/logout") {
+            return jsonResponse({ revoked: true });
+        }
         if (path === "/api/admin/users" && call.method === "GET") {
             return overrides.users ? overrides.users() : jsonResponse({ users: [] });
         }

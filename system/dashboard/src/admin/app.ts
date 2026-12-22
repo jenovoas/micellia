@@ -528,15 +528,25 @@ export class AdminApp {
         return `No se pudo iniciar sesión: ${errorMessage(error)}`;
     }
 
-    private async handleLogout(): Promise<void> {
-        const button = this.el<HTMLButtonElement>("logout-button");
-        button.disabled = true;
-        let logoutFailed = false;
-        try {
-            await this.api.logout();
-        } catch (error) {
-            if (!(error instanceof ApiError && error.status === 401)) logoutFailed = true;
-        }
+    private setLogoutControlsDisabled(disabled: boolean): void {
+        this.el<HTMLButtonElement>("logout-button").disabled = disabled;
+        const retry = this.doc.getElementById("retry-logout-button") as HTMLButtonElement | null;
+        if (retry) retry.disabled = disabled;
+    }
+
+    private showLogoutFailure(message: string): void {
+        this.el("logout-failure-detail").textContent = message;
+        setHidden(this.el("logout-failure"), false);
+    }
+
+    private hideLogoutFailure(): void {
+        const banner = this.doc.getElementById("logout-failure");
+        if (!banner) return;
+        this.el("logout-failure-detail").textContent = "";
+        setHidden(banner, true);
+    }
+
+    private finishLocalLogout(): void {
         this.authCheckToken++;
         this.ordersRequestId++;
         this.truthRequestId++;
@@ -545,14 +555,60 @@ export class AdminApp {
         this.stopRealtime();
         this.closeOpenDialogs();
         this.resetDataState();
-        this.setAuthView("unauthenticated");
-        this.showToast(
-            logoutFailed
-                ? "Se cerró la sesión en este navegador, pero el portal no confirmó la revocación."
-                : "Sesión cerrada.",
-            logoutFailed ? "error" : "info",
-        );
-        button.disabled = false;
+    }
+
+    private async handleLogout(): Promise<void> {
+        const button = this.el<HTMLButtonElement>("logout-button");
+        if (button.disabled) return;
+        this.setLogoutControlsDisabled(true);
+        try {
+            let logoutError: unknown = null;
+            try {
+                await this.api.logout();
+            } catch (error) {
+                logoutError = error;
+            }
+
+            if (logoutError === null) {
+                this.finishLocalLogout();
+                this.setAuthView("unauthenticated");
+                this.showToast("Sesión cerrada.", "info");
+                return;
+            }
+
+            // El cierre no se confirmó: revalidamos la sesión antes de tocar el estado local.
+            let sessionState: "active" | "inactive" | "unknown" = "unknown";
+            try {
+                const session = await this.api.getSession();
+                this.session = session;
+                this.applySession(session);
+                sessionState = "active";
+            } catch (error) {
+                if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+                    sessionState = "inactive";
+                } else {
+                    sessionState = "unknown";
+                }
+            }
+
+            if (sessionState === "inactive") {
+                this.finishLocalLogout();
+                this.setAuthView(
+                    "unauthenticated",
+                    "Tu sesión ya no está activa en el servidor. Ingresa nuevamente.",
+                );
+                return;
+            }
+
+            const reason = AdminApp.errorDetail(logoutError);
+            this.showLogoutFailure(
+                sessionState === "active"
+                    ? `No se pudo cerrar la sesión (${reason}). La cookie de sesión sigue activa en este navegador; reintenta el cierre antes de dejar el equipo.`
+                    : `No se pudo cerrar la sesión (${reason}) ni confirmar su estado con el servidor. La sesión local se mantiene; reintenta el cierre.`,
+            );
+        } finally {
+            this.setLogoutControlsDisabled(false);
+        }
     }
 
     private handleUnauthorized(error: unknown): boolean {
@@ -1055,6 +1111,10 @@ export class AdminApp {
             this.openEditDialog(target.dataset.userId ?? "");
         } else if (action === "reset-user-password") {
             this.openResetDialog(target.dataset.userId ?? "");
+        } else if (action === "retry-logout") {
+            await this.handleLogout();
+        } else if (action === "dismiss-logout-failure") {
+            this.hideLogoutFailure();
         }
     }
 
@@ -1477,18 +1537,13 @@ export class AdminApp {
                 : "Cliente";
             const total = typeof data.total_amount === "number" ? ` (${formatAmount(data.total_amount)})` : "";
             this.addLog("obs", "info", `Pedido de ${customer}${total} firmado en TruthSync.`);
-            if (this.activeView === "pedidos") {
-                void this.loadOrders(true);
-            } else if (this.activeView === "resumen") {
-                void this.loadOrders(true);
-                void this.loadTruthSync(true);
-            }
+            this.invalidateOrderCachesAfterRealtimeEvent();
             this.renderMonitoring();
             return;
         }
         if (data.type === "order_status_update") {
-            if (this.activeView === "pedidos") void this.loadOrders(true);
-            else if (this.activeView === "resumen") void this.loadOrders(true);
+            this.invalidateOrderCachesAfterRealtimeEvent();
+            this.renderMonitoring();
             return;
         }
         if (data.cell_id !== undefined && data.cell_id !== null && data.cell_id !== "") {
@@ -1506,6 +1561,26 @@ export class AdminApp {
 
     private chamberStateName(key: string): string {
         return CHAMBER_STATES[key]?.name ?? key;
+    }
+
+    /**
+     * Un pedido nuevo o un cambio de estado invalida pedidos y ledger aunque
+     * la vista activa sea otra; si el operador vuelve a Pedidos/Resumen/Ledger
+     * se consulta el servidor en lugar de servir la caché anterior.
+     */
+    private invalidateOrderCachesAfterRealtimeEvent(): void {
+        this.ordersRequestId++;
+        this.truthRequestId++;
+        this.ordersState = { status: "idle" };
+        this.truthState = { status: "idle" };
+        if (this.activeView === "pedidos") {
+            void this.loadOrders();
+        } else if (this.activeView === "resumen") {
+            void this.loadOrders();
+            void this.loadTruthSync();
+        } else if (this.activeView === "ledger") {
+            void this.loadTruthSync();
+        }
     }
 
     private updateSensors(data: Record<string, unknown>): void {
@@ -1708,6 +1783,7 @@ export class AdminApp {
         clear(this.el("toast-region"));
         this.el("topbar-tenant").textContent = "";
         setHidden(this.el("topbar-tenant"), true);
+        this.hideLogoutFailure();
 
         for (const [floatId, s60Id, circleId] of [
             ["temp-float", "temp-s60", "temp-gauge-circle"],

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createFakeFetch, defaultHandler, flush, navigateTo, startApp } from "./helpers";
+import { createFakeFetch, defaultHandler, flush, jsonResponse, navigateTo, startApp, testOrder } from "./helpers";
 
 class FakeSocket {
     readyState = 0;
@@ -78,6 +78,68 @@ describe("Monitoreo en tiempo real", () => {
         expect(document.getElementById("log-viewport")?.textContent).toContain(
             "Sin conexión con Cortex: no se aplicó ningún cambio.",
         );
+    });
+
+    it("invalida la caché de pedidos cuando llegan eventos en otras vistas y recarga al volver", async () => {
+        let orders = [testOrder];
+        let socket: FakeSocket | null = null;
+        const fake = createFakeFetch((call) => {
+            const path = call.url.split("?")[0];
+            if (path === "/api/orders" && call.method === "GET") return jsonResponse(orders);
+            if (path === "/api/truthsync/verify") {
+                return jsonResponse({
+                    tenant_id: "micelia",
+                    chain_valid: true,
+                    ledger_entries: orders.length,
+                    orders_count: orders.length,
+                });
+            }
+            if (path === "/api/admin/users" && call.method === "GET") return jsonResponse({ users: [] });
+            return defaultHandler()(call);
+        });
+        await startApp(fake, {
+            webSocketFactory: (url) => {
+                socket = new FakeSocket(url);
+                return socket as unknown as WebSocket;
+            },
+        });
+        socket!.open();
+        const orderCalls = (): number =>
+            fake.calls.filter((call) => call.method === "GET" && call.url.split("?")[0] === "/api/orders").length;
+
+        navigateTo("monitoreo");
+        await flush();
+        const initialCalls = orderCalls();
+
+        orders = [
+            { ...testOrder, status: "Entregado" },
+            { ...testOrder, id: 18, customer_name: "Cliente Nuevo", status: "Procesando" },
+        ];
+        socket!.emit({ type: "order", customer_name: "Cliente Nuevo", total_amount: 12990 });
+        await flush();
+        expect(orderCalls()).toBe(initialCalls);
+
+        navigateTo("pedidos");
+        await flush();
+        expect(orderCalls()).toBe(initialCalls + 1);
+        expect(document.getElementById("orders-content")?.textContent).toContain("Cliente Nuevo");
+        expect(document.querySelector<HTMLSelectElement>('select[data-order-id="17"]')?.value).toBe("Entregado");
+
+        navigateTo("usuarios");
+        await flush();
+        const afterFirstRefresh = orderCalls();
+        orders = [
+            { ...testOrder, status: "Cosechando" },
+            { ...testOrder, id: 18, customer_name: "Cliente Nuevo", status: "Entregado" },
+        ];
+        socket!.emit({ type: "order_status_update", order_id: 17, new_status: "Cosechando" });
+        await flush();
+        expect(orderCalls()).toBe(afterFirstRefresh);
+
+        navigateTo("pedidos");
+        await flush();
+        expect(orderCalls()).toBe(afterFirstRefresh + 1);
+        expect(document.querySelector<HTMLSelectElement>('select[data-order-id="17"]')?.value).toBe("Cosechando");
     });
 
     it("cambia de bitácora con clic y teclado sin perder accesibilidad", async () => {

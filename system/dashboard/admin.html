@@ -225,6 +225,20 @@
                 </div>
             </header>
 
+            <div id="logout-failure" class="logout-failure alert alert--danger" role="alert" hidden>
+                <div class="logout-failure__copy">
+                    <strong>Cierre de sesión pendiente</strong>
+                    <span id="logout-failure-detail"></span>
+                </div>
+                <div class="logout-failure__actions">
+                    <button id="retry-logout-button" class="btn btn--secondary btn--small" type="button" data-action="retry-logout">
+                        <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"></use></svg>
+                        <span>Reintentar cierre</span>
+                    </button>
+                    <button class="btn btn--ghost btn--small" type="button" data-action="dismiss-logout-failure">Ocultar aviso</button>
+                </div>
+            </div>
+
             <main id="contenido" class="main-content" tabindex="-1">
                 <section id="view-resumen" class="view" data-view="resumen" aria-labelledby="title-resumen">
                     <header class="view-head">
