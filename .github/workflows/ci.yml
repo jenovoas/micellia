@@ -45,3 +45,42 @@ jobs:
 
       - name: test-dashboard (XSS regression)
         run: make test-dashboard
+
+  dashboard:
+    name: Dashboard frontend (system/dashboard)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, luna]
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: system/dashboard
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: system/dashboard/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Verify committed build artifacts
+        run: git diff --exit-code -- admin.js admin.css
