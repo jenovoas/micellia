@@ -974,6 +974,7 @@
       __publicField(this, "usersState", { status: "idle" });
       __publicField(this, "usersQuery", {});
       __publicField(this, "usersHasLoaded", false);
+      __publicField(this, "usersCache", /* @__PURE__ */ new Map());
       __publicField(this, "ordersSearch", "");
       __publicField(this, "ordersStatus", "");
       __publicField(this, "ordersRequestId", 0);
@@ -1553,6 +1554,7 @@
         if (requestId !== this.usersRequestId) return;
         this.usersState = { status: "success", data };
         this.usersHasLoaded = true;
+        for (const user of data.users) this.usersCache.set(user.id, user);
       } catch (error) {
         if (requestId !== this.usersRequestId) return;
         if (this.handleUnauthorized(error)) return;
@@ -1834,6 +1836,8 @@
         this.openEditDialog(target.dataset.userId ?? "");
       } else if (action === "reset-user-password") {
         this.openResetDialog(target.dataset.userId ?? "");
+      } else if (action === "assign-temporary-password") {
+        this.openResetDialog(target.dataset.userId ?? "", "temporary");
       } else if (action === "retry-logout") {
         await this.handleLogout();
       } else if (action === "dismiss-logout-failure") {
@@ -1841,8 +1845,43 @@
       }
     }
     findUser(userId) {
-      if (this.usersState.status !== "success") return null;
-      return this.usersState.data.users.find((user) => user.id === userId) ?? null;
+      if (this.usersState.status === "success") {
+        const user = this.usersState.data.users.find((item) => item.id === userId);
+        if (user) return user;
+      }
+      return this.usersCache.get(userId) ?? null;
+    }
+    clearUsersActionStatus() {
+      const status = this.doc.getElementById("users-action-status");
+      if (!status) return;
+      status.replaceChildren();
+      status.hidden = true;
+    }
+    showUsersActionStatus(email, userId, body, actionLabel) {
+      const container = this.el("users-action-status");
+      const action = h(
+        "button",
+        {
+          className: "btn btn--primary",
+          attrs: {
+            type: "button",
+            "data-action": "assign-temporary-password",
+            "data-user-id": userId,
+            "aria-label": `Asignar contraseña temporal a ${email}`
+          }
+        },
+        [icon("icon-key"), h("span", { text: actionLabel })]
+      );
+      container.replaceChildren(
+        renderNotice({
+          tone: "pending",
+          iconName: "icon-alert",
+          title: "Correo no disponible: usa una contraseña temporal",
+          body: [body],
+          actions: [action]
+        })
+      );
+      container.hidden = false;
     }
     /* ------------------------------------------------------------------ */
     /* Diálogos                                                            */
@@ -1876,7 +1915,7 @@
     resetDialog(dialog) {
       const form = dialog.querySelector("form");
       form?.reset();
-      for (const alert of dialog.querySelectorAll('[role="alert"]')) {
+      for (const alert of dialog.querySelectorAll('[role="alert"], [role="status"]')) {
         this.setAlert(alert, null);
       }
       for (const error of dialog.querySelectorAll(".field-error")) {
@@ -1904,8 +1943,8 @@
       if (this.usersState.status !== "success") return;
       const dialog = this.el("user-modal");
       this.resetDialog(dialog);
-      const invitationRadio = dialog.querySelector('input[name="create-access-mode"][value="invitation"]');
-      if (invitationRadio) invitationRadio.checked = true;
+      const temporaryRadio = dialog.querySelector('input[name="create-access-mode"][value="temporary"]');
+      if (temporaryRadio) temporaryRadio.checked = true;
       this.syncCreateAccessMode();
       this.openDialog(dialog);
     }
@@ -1938,17 +1977,18 @@
       this.el("edit-user-active").checked = user.active;
       this.openDialog(dialog);
     }
-    openResetDialog(userId) {
+    openResetDialog(userId, mode = "email") {
       const user = this.findUser(userId);
       if (!user) return;
       const dialog = this.el("reset-password-modal");
       this.resetDialog(dialog);
       this.el("reset-user-id").value = user.id;
       this.el("reset-user-email").textContent = user.email;
-      const emailRadio = dialog.querySelector('input[name="reset-mode"][value="email"]');
-      if (emailRadio) emailRadio.checked = true;
+      const targetRadio = dialog.querySelector(`input[name="reset-mode"][value="${mode}"]`);
+      if (targetRadio) targetRadio.checked = true;
       this.syncResetMode();
       this.openDialog(dialog);
+      if (mode === "temporary") this.el("reset-password-value").focus();
     }
     syncResetMode() {
       const temporary = this.checkedRadioValue("reset-mode") === "temporary";
@@ -2027,12 +2067,21 @@
           send_invitation: !temporary,
           ...temporary ? { password: passwordInput.value } : {}
         });
-        this.closeDialog(this.el("user-modal"));
         const createdEmail = result.user.email || email;
-        this.showToast(
-          !temporary && result.invitation_sent === false ? `Usuario creado: ${createdEmail}. Correo no disponible; usa contraseña temporal.` : `Usuario creado: ${createdEmail}`,
-          "success"
-        );
+        this.usersCache.set(result.user.id, result.user);
+        this.closeDialog(this.el("user-modal"));
+        if (result.invitation_sent) {
+          this.clearUsersActionStatus();
+          this.showToast(`Usuario creado: ${createdEmail}`, "success");
+        } else {
+          const requestedInvitation = !temporary;
+          this.showUsersActionStatus(
+            createdEmail,
+            result.user.id,
+            requestedInvitation ? `El usuario ${createdEmail} se creó sin correo enviado. Asigna una contraseña temporal para darle acceso.` : `El usuario ${createdEmail} se creó con contraseña temporal y sin correo enviado.`,
+            requestedInvitation ? "Asignar contraseña temporal" : "Cambiar contraseña temporal"
+          );
+        }
         await this.loadUsers(true);
       } catch (error) {
         if (this.handleUnauthorized(error)) return;
@@ -2063,6 +2112,7 @@
           role: roleSelect.value,
           active: activeInput.checked
         });
+        this.usersCache.set(result.user.id, result.user);
         this.closeDialog(this.el("edit-user-modal"));
         this.showToast(`Cambios guardados para ${result.user.email || email}.`, "success");
         await this.loadUsers(true);
@@ -2081,8 +2131,10 @@
       const submit = this.el("reset-password-submit");
       const email = this.el("reset-user-email").textContent ?? "";
       const mode = this.checkedRadioValue("reset-mode") === "temporary" ? "temporary" : "email";
+      const statusEl = this.el("reset-password-status");
       this.setFieldError(passwordInput, this.el("reset-password-value-error"), null);
       this.setAlert(alertEl, null);
+      this.setAlert(statusEl, null);
       if (userId === "") return;
       if (mode === "temporary" && passwordInput.value.length < 12) {
         this.setFieldError(
@@ -2094,14 +2146,28 @@
         return;
       }
       const payload = mode === "email" ? { mode: "email" } : { mode: "temporary", temporary_password: passwordInput.value };
-      const originalText = submit.textContent ?? "Enviar restablecimiento";
       submit.disabled = true;
       submit.textContent = "Procesando…";
       try {
         const result = await this.usersApi.resetPassword(userId, payload);
+        if (result.status === "pending_delivery") {
+          this.setAlert(
+            statusEl,
+            `Correo no disponible: usa una contraseña temporal. No se envió ningún correo a ${email || "este usuario"}; define una contraseña temporal aquí mismo.`
+          );
+          const dialog = this.el("reset-password-modal");
+          const temporaryRadio = dialog.querySelector(
+            'input[name="reset-mode"][value="temporary"]'
+          );
+          if (temporaryRadio) temporaryRadio.checked = true;
+          this.syncResetMode();
+          passwordInput.focus();
+          return;
+        }
         this.closeDialog(this.el("reset-password-modal"));
+        this.clearUsersActionStatus();
         this.showToast(
-          mode === "email" ? result.status === "pending_delivery" ? `Correo no disponible para ${email}; usa contraseña temporal.` : `Solicitud de restablecimiento enviada a ${email}.` : `Contraseña temporal actualizada para ${email}.`,
+          result.mode === "temporary" || result.status === "updated" ? `Contraseña temporal actualizada para ${email}.` : `Solicitud de restablecimiento enviada a ${email}.`,
           "success"
         );
       } catch (error) {
@@ -2109,7 +2175,7 @@
         this.setAlert(alertEl, this.mutationErrorMessage(error, "No se pudo restablecer la contraseña"));
       } finally {
         submit.disabled = false;
-        submit.textContent = originalText;
+        submit.textContent = this.checkedRadioValue("reset-mode") === "temporary" ? "Guardar contraseña" : "Enviar restablecimiento";
       }
     }
     /* ------------------------------------------------------------------ */
@@ -2426,6 +2492,7 @@
       this.usersState = { status: "idle" };
       this.usersQuery = {};
       this.usersHasLoaded = false;
+      this.usersCache.clear();
       this.ordersSearch = "";
       this.ordersStatus = "";
       this.currentChamberState = null;
@@ -2437,6 +2504,7 @@
       this.el("users-filter-form").reset();
       this.el("orders-summary").textContent = "";
       this.el("users-summary").textContent = "";
+      this.clearUsersActionStatus();
       clear(this.el("overview-content"));
       clear(this.el("orders-content"));
       clear(this.el("users-content"));

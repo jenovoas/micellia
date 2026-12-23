@@ -988,6 +988,10 @@ select {
     font-weight: 500;
 }
 
+.users-status {
+    margin-bottom: 1rem;
+}
+
 .fieldset {
     border: 0;
     padding: 0;
