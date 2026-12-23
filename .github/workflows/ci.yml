@@ -108,4 +108,4 @@ jobs:
         run: npm run build
 
       - name: Verify committed build artifacts
-        run: git diff --exit-code -- admin.js admin.css
+        run: git diff --exit-code -- admin.js admin.css admin.html index.html biblioteca.html dossier.html view_doc.html articulos sitemap.xml

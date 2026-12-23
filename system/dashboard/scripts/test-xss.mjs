@@ -48,8 +48,8 @@ for (const [pattern, label] of forbiddenPatterns) {
 assert.equal(/\son[a-z]+\s*=/i.test(html), false, 'admin.html no debe tener handlers inline');
 assert.equal(/javascript:/i.test(html), false, 'admin.html no debe enlazar javascript:');
 assert.equal(/\sstyle\s*=/i.test(html), false, 'admin.html no debe usar estilos inline');
-assert.ok(html.includes('src="admin.js"'), 'admin.html debe cargar el bundle admin.js');
-assert.ok(html.includes('href="admin.css"'), 'admin.html debe cargar admin.css');
+assert.match(html, /src="admin\.js\?v=[0-9a-f]{12}"/, 'admin.html debe cargar el bundle admin.js con hash de contenido');
+assert.match(html, /href="admin\.css\?v=[0-9a-f]{12}"/, 'admin.html debe cargar admin.css con hash de contenido');
 assert.ok(html.includes('id="admin-shell"'), 'admin.html debe incluir el shell del panel');
 assert.ok(html.includes('id="view-usuarios"'), 'admin.html debe incluir el módulo de usuarios');
 

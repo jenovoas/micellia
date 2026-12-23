@@ -8,7 +8,7 @@
     "lint": "eslint src tests scripts vitest.config.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build": "node scripts/build-admin.mjs",
+    "build": "node scripts/build-admin.mjs && node scripts/build-seo-pages.mjs && node scripts/version-static-assets.mjs",
     "verify": "npm run lint && npm run typecheck && npm run test && npm run build"
   },
   "devDependencies": {
