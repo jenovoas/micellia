@@ -121,8 +121,8 @@ describe("AdminUsersApi · altas, edición y contraseña", () => {
         expect(fake.calls).toHaveLength(0);
     });
 
-    it("envía POST de creación con invitación sin contraseña", async () => {
-        const fake = createFakeFetch(() => jsonResponse({ user: ana, invitation_sent: true }, 201));
+    it("envía POST de creación con invitación sin contraseña y sin afirmar envío", async () => {
+        const fake = createFakeFetch(() => jsonResponse({ user: ana, invitation_sent: false }, 201));
         const api = new AdminUsersApi({ fetchImpl: fake.fetchImpl });
 
         const result = await api.createUser({
@@ -132,7 +132,7 @@ describe("AdminUsersApi · altas, edición y contraseña", () => {
             send_invitation: true,
         });
 
-        expect(result).toEqual({ user: ana, invitation_sent: true });
+        expect(result).toEqual({ user: ana, invitation_sent: false });
         expect(fake.calls[0]?.method).toBe("POST");
         expect(fake.calls[0]?.url).toBe("/api/admin/users");
         expect(fake.calls[0]?.body).toEqual({
@@ -146,13 +146,14 @@ describe("AdminUsersApi · altas, edición y contraseña", () => {
     it("envía contraseña temporal cuando no hay invitación", async () => {
         const fake = createFakeFetch(() => jsonResponse({ user: ana }, 201));
         const api = new AdminUsersApi({ fetchImpl: fake.fetchImpl });
-        await api.createUser({
+        const result = await api.createUser({
             name: "Ana Pérez",
             email: "ana@micelia.cl",
             role: "technician",
             send_invitation: false,
             password: "una-clave-larga-123",
         });
+        expect(result.invitation_sent).toBe(false);
         expect(fake.calls[0]?.body).toEqual({
             name: "Ana Pérez",
             email: "ana@micelia.cl",
@@ -205,14 +206,14 @@ describe("AdminUsersApi · altas, edición y contraseña", () => {
     it("restablece con modo email y modo temporal, incluido 204", async () => {
         const fake = createFakeFetch((call) => {
             if (call.body && (call.body as { mode?: string }).mode === "email") {
-                return jsonResponse({ user_id: "u-1", mode: "email", status: "sent" });
+                return jsonResponse({ user_id: "u-1", mode: "email", status: "pending_delivery" });
             }
             return new Response(null, { status: 204 });
         });
         const api = new AdminUsersApi({ fetchImpl: fake.fetchImpl });
 
         const emailResult = await api.resetPassword("u-1", { mode: "email" });
-        expect(emailResult).toEqual({ user_id: "u-1", mode: "email", status: "sent" });
+        expect(emailResult).toEqual({ user_id: "u-1", mode: "email", status: "pending_delivery" });
         expect(fake.calls[0]?.url).toBe("/api/admin/users/u-1/reset-password");
         expect(fake.calls[0]?.body).toEqual({ mode: "email" });
 

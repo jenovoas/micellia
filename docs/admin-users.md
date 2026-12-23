@@ -126,12 +126,14 @@ Respuesta **201**:
     "created_at": "2026-12-22 23:50:00+00",
     "last_login_at": null
   },
-  "invitation_sent": true
+  "invitation_sent": false
 }
 ```
 
-`invitation_sent` es `true` cuando se solicitó invitación y `false` cuando se
-creó con contraseña temporal.
+`invitation_sent` es siempre `false`: no hay transporte de correo integrado, por
+lo que la API nunca afirma que una invitación fue enviada. El token de
+invitación solo se registra como hash en el servidor. El panel muestra el aviso
+«correo no disponible, usar contraseña temporal».
 
 Errores: **400** `invalid_payload`, `invalid_name`, `invalid_email`,
 `weak_password`, `password_too_long`, `password_required`,
@@ -163,8 +165,13 @@ Por correo:
 Respuesta **200**:
 
 ```json
-{ "user_id": "1", "mode": "email", "status": "sent" }
+{ "user_id": "1", "mode": "email", "status": "pending_delivery" }
 ```
+
+`pending_delivery` indica que el token de restablecimiento quedó registrado
+(hash SHA-256), pero no existe transporte de correo que lo entregue; la API no
+responde `sent`. El panel muestra «correo no disponible, usar contraseña
+temporal».
 
 Contraseña temporal:
 
@@ -215,10 +222,11 @@ Errores: **400** `invalid_mode`, `invalid_payload`, `weak_password`,
   backend esos códigos ya no aparecen salvo error de ruta. Los 409 (`email_conflict`
   y `last_admin`) se muestran como conflicto.
 - **Límite conocido:** el repositorio no contiene transporte SMTP ni proveedor de
-  correo saliente. `POST /api/admin/users` con `send_invitation: true` y
-  `reset-password` con `mode: "email"` emiten y guardan el hash del token, pero no
-  envían un correo real. `invitation_sent: true` y `status: "sent"` indican emisión
-  registrada, no entrega SMTP verificada. Falta integrar el transporte de correo.
+  correo saliente. Para no dar una respuesta falsa, `POST /api/admin/users` con
+  `send_invitation: true` devuelve `invitation_sent: false` y `reset-password`
+  con `mode: "email"` devuelve `status: "pending_delivery"`; ambos guardan solo el
+  hash del token y no afirman envío. El panel informa «correo no disponible, usar
+  contraseña temporal». No se implementó SMTP ni consumo de tokens.
 - Tampoco existe aún un endpoint público que consuma los tokens de invitación o
   restablecimiento por correo; mientras tanto, la cuenta se puede activar con
   `reset-password` en modo `temporary` desde administración.

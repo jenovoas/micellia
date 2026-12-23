@@ -1088,7 +1088,8 @@ pub async fn create_user(
         StatusCode::CREATED,
         Json(serde_json::json!({
             "user": user,
-            "invitation_sent": payload.send_invitation,
+            // No hay transporte de correo: nunca afirmar que la invitación fue enviada.
+            "invitation_sent": false,
         })),
     ))
 }
@@ -1173,7 +1174,7 @@ pub async fn reset_password(
             Ok(Json(serde_json::json!({
                 "user_id": id.to_string(),
                 "mode": "email",
-                "status": "sent",
+                "status": "pending_delivery",
             })))
         }
         "temporary" => {

@@ -125,7 +125,7 @@ describe("Módulo Usuarios y accesos", () => {
         const fake = createFakeFetch((call) => {
             const path = call.url.split("?")[0];
             if (path === "/api/admin/users" && call.method === "POST") {
-                return jsonResponse({ user: { ...testUser, id: "u-3", email: "nuevo@micelia.cl", name: "Nuevo" }, invitation_sent: true }, 201);
+                return jsonResponse({ user: { ...testUser, id: "u-3", email: "nuevo@micelia.cl", name: "Nuevo" }, invitation_sent: false }, 201);
             }
             if (path === "/api/admin/users" && call.method === "GET") {
                 return jsonResponse({ users: [testUser] });
@@ -154,7 +154,10 @@ describe("Módulo Usuarios y accesos", () => {
         });
         expect(dialog?.hasAttribute("open")).toBe(false);
         expect(document.querySelectorAll("#toast-region .toast--success")).toHaveLength(1);
-        expect(document.querySelector("#toast-region")?.textContent).toContain("nuevo@micelia.cl");
+        const toast = document.querySelector("#toast-region")?.textContent ?? "";
+        expect(toast).toContain("nuevo@micelia.cl");
+        expect(toast).toContain("Correo no disponible");
+        expect(toast).toContain("contraseña temporal");
         const getCalls = fake.calls.filter((call) => call.method === "GET" && call.url.startsWith("/api/admin/users"));
         expect(getCalls.length).toBeGreaterThanOrEqual(2);
     });
@@ -211,6 +214,9 @@ describe("Módulo Usuarios y accesos", () => {
                 return jsonResponse({ user: { ...testUser, role: "admin", active: false } });
             }
             if (path === "/api/admin/users/u-1/reset-password" && call.method === "POST") {
+                if (call.body && (call.body as { mode?: string }).mode === "email") {
+                    return jsonResponse({ user_id: "u-1", mode: "email", status: "pending_delivery" });
+                }
                 return jsonResponse({ user_id: "u-1", mode: "temporary", status: "updated" });
             }
             if (path === "/api/admin/users") return jsonResponse({ users: [testUser] });
@@ -254,6 +260,23 @@ describe("Módulo Usuarios y accesos", () => {
         expect(resetCall?.body).toEqual({ mode: "temporary", temporary_password: "nueva-clave-1234" });
         expect(resetDialog?.hasAttribute("open")).toBe(false);
         expect(document.querySelector("#toast-region")?.textContent).toContain("Contraseña temporal actualizada");
+
+        const resetButtonEmail = document.querySelector<HTMLButtonElement>(
+            '[data-action="reset-user-password"][data-user-id="u-1"]',
+        );
+        resetButtonEmail?.click();
+        const emailDialog = document.getElementById("reset-password-modal");
+        expect(emailDialog?.hasAttribute("open")).toBe(true);
+        const emailMode = document.querySelector<HTMLInputElement>('input[name="reset-mode"][value="email"]');
+        emailMode!.checked = true;
+        emailMode!.dispatchEvent(new Event("change", { bubbles: true }));
+        submit("reset-password-form");
+        await flush();
+        const emailCall = fake.calls.filter((call) => call.url === "/api/admin/users/u-1/reset-password").at(-1);
+        expect(emailCall?.body).toEqual({ mode: "email" });
+        const emailToast = document.querySelector("#toast-region")?.textContent ?? "";
+        expect(emailToast).toContain("Correo no disponible");
+        expect(emailToast).toContain("contraseña temporal");
     });
 
     it("escapa nombres y correos maliciosos como texto", async () => {

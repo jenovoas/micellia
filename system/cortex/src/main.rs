@@ -2899,7 +2899,7 @@ FwIDAQAB
         assert_eq!(created["user"]["email"], "ana@micelia.cl");
         assert_eq!(created["user"]["role"], "employee");
         assert_eq!(created["user"]["active"], true);
-        assert_eq!(created["invitation_sent"], true);
+        assert_eq!(created["invitation_sent"], false);
         assert!(created["user"].get("password").is_none());
         assert!(created["user"].get("password_hash").is_none());
         let user_id = created["user"]["id"].as_str().unwrap().to_string();
@@ -3238,7 +3238,7 @@ FwIDAQAB
         .await;
         assert_eq!(status, 200);
         assert_eq!(body["mode"], "email");
-        assert_eq!(body["status"], "sent");
+        assert_eq!(body["status"], "pending_delivery");
         assert!(body.get("token").is_none());
 
         for payload in [

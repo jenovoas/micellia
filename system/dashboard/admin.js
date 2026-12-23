@@ -146,11 +146,12 @@
   }
   function normalizeCreateResponse(raw) {
     if (isRecord(raw) && "user" in raw) {
-      const response = { user: normalizeUser(raw.user) };
-      if (typeof raw.invitation_sent === "boolean") response.invitation_sent = raw.invitation_sent;
-      return response;
+      return {
+        user: normalizeUser(raw.user),
+        invitation_sent: raw.invitation_sent === true
+      };
     }
-    return { user: normalizeUser(raw) };
+    return { user: normalizeUser(raw), invitation_sent: false };
   }
   function normalizeUpdateResponse(raw) {
     if (isRecord(raw) && "user" in raw) return { user: normalizeUser(raw.user) };
@@ -161,14 +162,14 @@
       return {
         user_id: userId,
         mode: payload.mode,
-        status: payload.mode === "email" ? "sent" : "updated"
+        status: payload.mode === "email" ? "pending_delivery" : "updated"
       };
     }
     if (!isRecord(raw)) {
       throw new ApiError(502, "Respuesta de restablecimiento inválida.", "server", "invalid_response");
     }
     const mode = raw.mode === "email" || raw.mode === "temporary" ? raw.mode : payload.mode;
-    const status = raw.status === "sent" || raw.status === "updated" ? raw.status : mode === "email" ? "sent" : "updated";
+    const status = raw.status === "pending_delivery" || raw.status === "updated" ? raw.status : mode === "email" ? "pending_delivery" : "updated";
     return {
       user_id: typeof raw.user_id === "string" || typeof raw.user_id === "number" ? String(raw.user_id) : userId,
       mode,
@@ -2027,7 +2028,11 @@
           ...temporary ? { password: passwordInput.value } : {}
         });
         this.closeDialog(this.el("user-modal"));
-        this.showToast(`Usuario creado: ${result.user.email || email}`, "success");
+        const createdEmail = result.user.email || email;
+        this.showToast(
+          !temporary && result.invitation_sent === false ? `Usuario creado: ${createdEmail}. Correo no disponible; usa contraseña temporal.` : `Usuario creado: ${createdEmail}`,
+          "success"
+        );
         await this.loadUsers(true);
       } catch (error) {
         if (this.handleUnauthorized(error)) return;
@@ -2093,10 +2098,10 @@
       submit.disabled = true;
       submit.textContent = "Procesando…";
       try {
-        await this.usersApi.resetPassword(userId, payload);
+        const result = await this.usersApi.resetPassword(userId, payload);
         this.closeDialog(this.el("reset-password-modal"));
         this.showToast(
-          mode === "email" ? `Solicitud de restablecimiento enviada a ${email}.` : `Contraseña temporal actualizada para ${email}.`,
+          mode === "email" ? result.status === "pending_delivery" ? `Correo no disponible para ${email}; usa contraseña temporal.` : `Solicitud de restablecimiento enviada a ${email}.` : `Contraseña temporal actualizada para ${email}.`,
           "success"
         );
       } catch (error) {

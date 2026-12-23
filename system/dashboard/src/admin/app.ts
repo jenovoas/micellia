@@ -1323,7 +1323,13 @@ export class AdminApp {
                 ...(temporary ? { password: passwordInput.value } : {}),
             });
             this.closeDialog(this.el<HTMLDialogElement>("user-modal"));
-            this.showToast(`Usuario creado: ${result.user.email || email}`, "success");
+            const createdEmail = result.user.email || email;
+            this.showToast(
+                !temporary && result.invitation_sent === false
+                    ? `Usuario creado: ${createdEmail}. Correo no disponible; usa contraseña temporal.`
+                    : `Usuario creado: ${createdEmail}`,
+                "success",
+            );
             await this.loadUsers(true);
         } catch (error) {
             if (this.handleUnauthorized(error)) return;
@@ -1398,11 +1404,13 @@ export class AdminApp {
         submit.disabled = true;
         submit.textContent = "Procesando…";
         try {
-            await this.usersApi.resetPassword(userId, payload);
+            const result = await this.usersApi.resetPassword(userId, payload);
             this.closeDialog(this.el<HTMLDialogElement>("reset-password-modal"));
             this.showToast(
                 mode === "email"
-                    ? `Solicitud de restablecimiento enviada a ${email}.`
+                    ? result.status === "pending_delivery"
+                        ? `Correo no disponible para ${email}; usa contraseña temporal.`
+                        : `Solicitud de restablecimiento enviada a ${email}.`
                     : `Contraseña temporal actualizada para ${email}.`,
                 "success",
             );
