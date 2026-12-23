@@ -318,7 +318,8 @@ cortex create-admin \
   comando `create-admin` por stdin sin filtrar la clave).
 - Prueba de concurrencia PostgreSQL: con `MICELIA_TEST_DATABASE_URL` definido,
   `cargo test` aplica `system/migrations/001_admin_users.sql` en una base efímera
-  y valida PATCH parciales concurrentes, la carrera login/reset y la guarda
+  y valida PATCH parciales concurrentes, la carrera login/reset (incluida una
+  variante forzada con `LOCK TABLE` para garantizar el orden) y la guarda
   `last_admin` con dos conexiones. En CI el job Rust levanta un service
   `postgres:16-alpine`; sin la variable, esa prueba se omite y el resto corre
   contra `MemoryStore`.

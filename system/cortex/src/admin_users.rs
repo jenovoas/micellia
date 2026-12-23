@@ -606,28 +606,50 @@ impl AdminUsersStore {
         id: i64,
         password_hash: &str,
     ) -> Result<bool, AuthError> {
-        let pg_guard = self.pg.lock().await;
-        if let Some(client) = pg_guard.as_ref() {
-            let row = client
+        let mut pg_guard = self.pg.lock().await;
+        if let Some(client) = pg_guard.as_mut() {
+            let tx = client.transaction().await.map_err(Self::db_error)?;
+            // Bloquea la misma fila objetivo que record_login/update_user para
+            // serializar el cambio de credencial con la emisión de sesiones.
+            let locked = tx
                 .query_opt(
-                    "WITH updated AS (
-                        UPDATE admin_users SET password_hash = $3, updated_at = NOW()
-                        WHERE id = $1 AND tenant_id = $2
-                        RETURNING id
-                     ), revoked AS (
-                        UPDATE admin_user_sessions SET revoked_at = NOW()
-                        WHERE tenant_id = $2 AND user_id = (SELECT id FROM updated) AND revoked_at IS NULL
-                     ), used_tokens AS (
-                        UPDATE admin_user_tokens SET used_at = NOW()
-                        WHERE tenant_id = $2 AND user_id = (SELECT id FROM updated)
-                          AND purpose = 'password_reset' AND used_at IS NULL
-                     )
-                     SELECT id FROM updated",
-                    &[&id, &tenant_id, &password_hash],
+                    "SELECT id FROM admin_users
+                     WHERE id = $1 AND tenant_id = $2
+                     FOR UPDATE",
+                    &[&id, &tenant_id],
                 )
                 .await
                 .map_err(Self::db_error)?;
-            return Ok(row.is_some());
+            if locked.is_none() {
+                let _ = tx.rollback().await;
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE admin_users SET password_hash = $3, updated_at = NOW()
+                 WHERE id = $1 AND tenant_id = $2",
+                &[&id, &tenant_id, &password_hash],
+            )
+            .await
+            .map_err(Self::db_error)?;
+            // Sentencias separadas dentro de la transacción: en READ COMMITTED
+            // cada una ve sesiones confirmadas mientras esperábamos el lock.
+            tx.execute(
+                "UPDATE admin_user_sessions SET revoked_at = NOW()
+                 WHERE tenant_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+                &[&tenant_id, &id],
+            )
+            .await
+            .map_err(Self::db_error)?;
+            tx.execute(
+                "UPDATE admin_user_tokens SET used_at = NOW()
+                 WHERE tenant_id = $1 AND user_id = $2
+                   AND purpose = 'password_reset' AND used_at IS NULL",
+                &[&tenant_id, &id],
+            )
+            .await
+            .map_err(Self::db_error)?;
+            tx.commit().await.map_err(Self::db_error)?;
+            return Ok(true);
         }
         drop(pg_guard);
         if !self.allow_memory {
@@ -742,35 +764,49 @@ impl AdminUsersStore {
         session_token_hash: &str,
         verified_password_hash: &str,
     ) -> Result<Option<UserRow>, AuthError> {
-        let pg_guard = self.pg.lock().await;
-        if let Some(client) = pg_guard.as_ref() {
-            // La condición sobre password_hash convierte verificación + emisión de
-            // sesión en una operación atómica frente a un reset concurrente.
-            let row = client
+        let mut pg_guard = self.pg.lock().await;
+        if let Some(client) = pg_guard.as_mut() {
+            let tx = client.transaction().await.map_err(Self::db_error)?;
+            // Mismo orden de bloqueo que set_password: fila objetivo primero.
+            let locked = tx
                 .query_opt(
-                    "WITH updated AS (
-                        UPDATE admin_users SET last_login_at = NOW(), updated_at = NOW()
-                        WHERE id = $1 AND tenant_id = $2 AND active = TRUE
-                          AND password_hash IS NOT DISTINCT FROM $5
-                        RETURNING id, tenant_id, email, name, role, active, password_hash,
-                                  created_at::text, last_login_at::text
-                     ), new_session AS (
-                        INSERT INTO admin_user_sessions (token_hash, user_id, tenant_id, expires_at)
-                        SELECT $3, id, tenant_id, NOW() + ($4::bigint * INTERVAL '1 second')
-                        FROM updated
-                     )
-                     SELECT * FROM updated",
-                    &[
-                        &id,
-                        &tenant_id,
-                        &session_token_hash,
-                        &SESSION_TTL_SECS,
-                        &verified_password_hash,
-                    ],
+                    "SELECT active, password_hash FROM admin_users
+                     WHERE id = $1 AND tenant_id = $2
+                     FOR UPDATE",
+                    &[&id, &tenant_id],
                 )
                 .await
                 .map_err(Self::db_error)?;
-            return row.as_ref().map(row_to_user).transpose();
+            let Some(locked) = locked else {
+                let _ = tx.rollback().await;
+                return Ok(None);
+            };
+            let active: bool = locked.get(0);
+            let password_hash: Option<String> = locked.get(1);
+            if !active || password_hash.as_deref() != Some(verified_password_hash) {
+                let _ = tx.rollback().await;
+                return Ok(None);
+            }
+            let row = tx
+                .query_one(
+                    "UPDATE admin_users SET last_login_at = NOW(), updated_at = NOW()
+                     WHERE id = $1 AND tenant_id = $2
+                     RETURNING id, tenant_id, email, name, role, active, password_hash,
+                               created_at::text, last_login_at::text",
+                    &[&id, &tenant_id],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            let user = row_to_user(&row)?;
+            tx.execute(
+                "INSERT INTO admin_user_sessions (token_hash, user_id, tenant_id, expires_at)
+                 VALUES ($1, $2, $3, NOW() + ($4::bigint * INTERVAL '1 second'))",
+                &[&session_token_hash, &id, &tenant_id, &SESSION_TTL_SECS],
+            )
+            .await
+            .map_err(Self::db_error)?;
+            tx.commit().await.map_err(Self::db_error)?;
+            return Ok(Some(user));
         }
         drop(pg_guard);
         if !self.allow_memory {
@@ -1433,6 +1469,35 @@ mod tests {
         client
     }
 
+    async fn pg_client_with_pid(url: &str) -> (tokio_postgres::Client, i32) {
+        let client = pg_client(url).await;
+        let pid: i32 = client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        (client, pid)
+    }
+
+    async fn wait_for_two_lock_waits(observer: &tokio_postgres::Client, pid_a: i32, pid_b: i32) {
+        for _ in 0..500 {
+            let row = observer
+                .query_one(
+                    "SELECT COUNT(*) FROM pg_stat_activity
+                     WHERE pid IN ($1, $2) AND wait_event_type = 'Lock'",
+                    &[&pid_a, &pid_b],
+                )
+                .await
+                .unwrap();
+            let waiting: i64 = row.get(0);
+            if waiting == 2 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("las sesiones {pid_a}/{pid_b} no quedaron bloqueadas a tiempo");
+    }
+
     #[tokio::test]
     async fn memory_store_preserves_partial_updates_and_credential_version() {
         let store = AdminUsersStore::new(true);
@@ -1624,27 +1689,29 @@ mod tests {
             .await
             .unwrap();
         let login_id: i64 = login_user.id.parse().unwrap();
+        let tok_stale = format!("tok-stale-{tenant}");
+        let tok_ok = format!("tok-ok-{tenant}");
         assert!(store_b
             .set_password(&tenant, login_id, "hash-new")
             .await
             .unwrap());
         assert!(store_a
-            .record_login(&tenant, login_id, &sha256_hex("tok-stale"), "hash-old")
+            .record_login(&tenant, login_id, &sha256_hex(&tok_stale), "hash-old")
             .await
             .unwrap()
             .is_none());
         assert!(store_a
-            .authenticate_session("tok-stale")
+            .authenticate_session(&tok_stale)
             .await
             .unwrap()
             .is_none());
         assert!(store_a
-            .record_login(&tenant, login_id, &sha256_hex("tok-ok"), "hash-new")
+            .record_login(&tenant, login_id, &sha256_hex(&tok_ok), "hash-new")
             .await
             .unwrap()
             .is_some());
         assert!(store_a
-            .authenticate_session("tok-ok")
+            .authenticate_session(&tok_ok)
             .await
             .unwrap()
             .is_some());
@@ -1662,16 +1729,77 @@ mod tests {
             .await
             .unwrap();
         let race_id: i64 = race_user.id.parse().unwrap();
-        let race_hash = sha256_hex("tok-race");
+        let race_token = format!("tok-race-{tenant}");
+        let race_hash = sha256_hex(&race_token);
         let (_login_result, _reset_result) = tokio::join!(
             store_a.record_login(&tenant, race_id, &race_hash, "hash-race-old"),
             store_b.set_password(&tenant, race_id, "hash-race-new")
         );
         assert!(store_a
-            .authenticate_session("tok-race")
+            .authenticate_session(&race_token)
             .await
             .unwrap()
             .is_none());
+
+        // 2c) Carrera forzada y determinista login vs reset:
+        // T1 (record_login) bloquea la fila objetivo y queda esperando en INSERT
+        // de sessions por un LOCK TABLE SHARE del test; T2 (set_password) inicia
+        // su sentencia y queda esperando la fila. Al liberar el lock, T2 debe ver
+        // la sesión ya confirmada y revocarla (falla con el CTE de snapshot viejo).
+        let (forced_client_a, pid_a) = pg_client_with_pid(&url).await;
+        let (forced_client_b, pid_b) = pg_client_with_pid(&url).await;
+        let forced_store_a = AdminUsersStore::with_pg(false, forced_client_a);
+        let forced_store_b = AdminUsersStore::with_pg(false, forced_client_b);
+        let forced_user = forced_store_a
+            .create_user(
+                &tenant,
+                "forced-race@pg.test",
+                "Forced Race",
+                AdminUserRole::Employee,
+                Some("hash-old-forced"),
+                None,
+            )
+            .await
+            .unwrap();
+        let forced_id: i64 = forced_user.id.parse().unwrap();
+        let forced_token = format!("tok-forced-{tenant}");
+        let forced_token_hash = sha256_hex(&forced_token);
+        let locker = pg_client(&url).await;
+        locker.batch_execute("BEGIN").await.unwrap();
+        locker
+            .batch_execute("LOCK TABLE admin_user_sessions IN SHARE MODE")
+            .await
+            .unwrap();
+        let observer = pg_client(&url).await;
+        let tenant_a = tenant.clone();
+        let tenant_b = tenant.clone();
+        let login_task = tokio::spawn(async move {
+            forced_store_a
+                .record_login(&tenant_a, forced_id, &forced_token_hash, "hash-old-forced")
+                .await
+        });
+        let reset_task = tokio::spawn(async move {
+            forced_store_b
+                .set_password(&tenant_b, forced_id, "hash-new-forced")
+                .await
+        });
+        wait_for_two_lock_waits(&observer, pid_a, pid_b).await;
+        locker.batch_execute("COMMIT").await.unwrap();
+        let login_forced = login_task.await.unwrap().unwrap();
+        let reset_forced = reset_task.await.unwrap().unwrap();
+        assert!(
+            login_forced.is_some(),
+            "record_login debía confirmar su sesión antes del reset"
+        );
+        assert!(reset_forced, "set_password debía actualizar la contraseña");
+        assert!(
+            store_a
+                .authenticate_session(&forced_token)
+                .await
+                .unwrap()
+                .is_none(),
+            "set_password debe revocar la sesión confirmada por record_login en la carrera"
+        );
 
         // 3) Dos admins activos desactivados a la vez: solo uno puede quedar fuera.
         let admin_a = store_a
