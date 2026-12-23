@@ -231,23 +231,91 @@ Errores: **400** `invalid_mode`, `invalid_payload`, `weak_password`,
   restablecimiento por correo; mientras tanto, la cuenta se puede activar con
   `reset-password` en modo `temporary` desde administración.
 
-## Migración (aditiva, no aplicada)
+## Despliegue
+
+### 1. Migración
 
 Archivo: `system/migrations/001_admin_users.sql`. Crea `admin_users`,
 `admin_user_tokens` y `admin_user_sessions` con índices y claves foráneas; no
-modifica ni elimina tablas existentes. Aplicación manual sugerida cuando se
-autorice (no ejecutada por este trabajo):
+modifica ni elimina tablas existentes. **No se aplica automáticamente** por el
+proceso Cortex y no fue ejecutada contra ningún entorno por este cambio.
+
+Orden recomendado:
+
+1. Respaldo de la base y ventana de mantenimiento sin escrituras de usuarios.
+2. Aplicar la migración **antes** de desplegar el binario/endpoints nuevos (sin
+   las tablas, `/api/admin/users` responde 503 `users_schema_missing`):
+   ```sh
+   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f system/migrations/001_admin_users.sql
+   ```
+3. Verificar que existan `admin_users`, `admin_user_tokens` y
+   `admin_user_sessions`.
+4. Configurar las variables de entorno y desplegar el binario nuevo.
+5. Crear el primer administrador (sección 3).
+
+Idempotencia: todas las sentencias usan `CREATE TABLE IF NOT EXISTS` /
+`CREATE INDEX IF NOT EXISTS`; repetir el archivo no duplica estructuras ni
+modifica datos. `DATABASE_URL` debe venir del gestor de secretos/entorno; no
+versionar credenciales.
+
+Reversión:
+
+- Revertir primero el binario a la versión anterior: las tablas son aditivas y
+  la versión previa las ignora, por lo que no requiere tocar datos.
+- Si además se decide retirar el esquema, detener escrituras del panel, respaldar
+  y ejecutar en este orden (destructivo e irreversible para usuarios/sesiones):
+  ```sql
+  DROP TABLE IF EXISTS admin_user_sessions;
+  DROP TABLE IF EXISTS admin_user_tokens;
+  DROP TABLE IF EXISTS admin_users;
+  ```
+  La migración no tiene tabla de versiones ni pasos de datos; el rollback es
+  manual y debe coordinarse igual que la aplicación.
+
+### 2. Variables de entorno (valores por defecto, sin secretos)
+
+| Variable | Valor por defecto | Uso |
+| --- | --- | --- |
+| `DATABASE_URL` | URL local de desarrollo definida en `PG_URL` de `system/cortex/src/main.rs` (sin credenciales reales; en producción definir por entorno/gestor de secretos) | PostgreSQL de TruthSync, portal y usuarios del panel; también lo usa `create-admin`. Si el servidor no conecta y `MICELIA_ALLOW_MEMORY_USERS` no está activo, `/api/admin/users` responde 503. |
+| `MICELIA_ALLOW_MEMORY_USERS` | vacío / `0` (desactivado) | Solo desarrollo/tests: con `1` usa `MemoryStore` en memoria para usuarios (se pierde al reiniciar). En producción dejarlo desactivado. |
+| `DEFAULT_TENANT_ID` | `micelia` (se valida y cae a `micelia` si es inválido) | Tenant por defecto para login local y valor por defecto de `--tenant` en `create-admin`. |
+| `STORE_PUBLIC_ORIGIN` | vacío (fail-closed) o el origen configurado del portal si existe | Origen propio exigido en escrituras con cookie (`Origin`); p. ej. el dominio público de la tienda, sin secretos. Debe configurarse para el panel con sesión local. |
+| `MICELIA_TEST_DATABASE_URL` | vacío (pruebas PostgreSQL omitidas) | Solo pruebas: URL de PostgreSQL efímero para concurrencia y CLI; nunca apuntar a producción. En CI se usa el service `postgres:16-alpine`. |
+
+### 3. Primer administrador del dueño (`jnovoas@pinguinoseguro.cl`)
+
+No existía un comando/endpoint de bootstrap; se implementó el subcomando
+`cortex create-admin` (código en `system/cortex/src/bootstrap.rs`):
 
 ```sh
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f system/migrations/001_admin_users.sql
+cortex create-admin \
+  --email jnovoas@pinguinoseguro.cl \
+  --name "Administración Micelia" \
+  --tenant micelia
 ```
+
+- Requiere `DATABASE_URL` apuntando a la base con la migración aplicada.
+- Solicita la contraseña por **stdin sin eco** (si la entrada no es terminal,
+  lee una línea de stdin); no acepta contraseña por argumento ni variable de
+  entorno.
+- Valida la política (mínimo 12 caracteres, máximo 72 bytes), calcula **bcrypt
+  coste 12** y guarda solo el hash. La clave nunca se imprime, registra ni
+  escribe en archivos; la salida solo muestra `id`, `email` y `tenant`.
+- Es idempotente: si el correo ya existe en el tenant no crea duplicados ni
+  cambia rol, estado o hash de contraseña; informa que ya existe y termina con
+  código 0. La inserción usa `ON CONFLICT DO NOTHING` para tolerar carreras.
+- En el binario desplegado está en `/usr/local/bin/cortex`; también puede
+  ejecutarse con `cargo run --release --manifest-path system/Cargo.toml -p cortex
+  -- create-admin ...` desde el repositorio. No requiere SMTP ni otros servicios.
 
 ## Verificación local
 
 - `make -C system check`
 - `make -C system test` (incluye pruebas de rol admin vs. resto, 403/401,
   aislamiento por tenant, validación DTO, 409 por duplicado, contraseñas nunca
-  expuestas, protección del último admin, restablecimiento y sesión local).
+  expuestas, protección del último admin, restablecimiento, sesión local,
+  bootstrap idempotente en memoria/PostgreSQL y prueba de integración del
+  comando `create-admin` por stdin sin filtrar la clave).
 - Prueba de concurrencia PostgreSQL: con `MICELIA_TEST_DATABASE_URL` definido,
   `cargo test` aplica `system/migrations/001_admin_users.sql` en una base efímera
   y valida PATCH parciales concurrentes, la carrera login/reset y la guarda

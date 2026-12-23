@@ -346,6 +346,7 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "jsonwebtoken",
+ "libc",
  "pyo3",
  "rand 0.8.7",
  "redis",

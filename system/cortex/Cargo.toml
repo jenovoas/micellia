@@ -23,3 +23,4 @@ base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rand = "0.8"
 bcrypt = "0.15"
+libc = "0.2"

@@ -1,5 +1,6 @@
 mod admin_users;
 mod auth;
+mod bootstrap;
 mod catalog;
 mod portal;
 mod truthsync;
@@ -47,7 +48,7 @@ const TCP_PORT: u16 = 4000;
 const HTTP_PORT: u16 = 8080;
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; img-src 'self' data: blob:; media-src 'self'; connect-src 'self' ws: wss:; frame-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
 const PERMISSIONS_POLICY: &str = "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()";
-const PG_URL: &str = "postgresql://postgres:postgres@localhost:5432/micelia";
+pub(crate) const PG_URL: &str = "postgresql://postgres:postgres@localhost:5432/micelia";
 const REDIS_URL: &str = "redis://127.0.0.1:6379/";
 const DEFAULT_TENANT_ID: &str = "micelia";
 const INITIAL_ORDER_STATUS: &str = "Pendiente de pago";
@@ -149,6 +150,10 @@ struct AppState {
 
 #[tokio::main]
 async fn main() {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if !cli_args.is_empty() {
+        std::process::exit(bootstrap::run_cli(cli_args).await);
+    }
     println!("Cortex daemon de Micelia inicializado.");
 
     let pg_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| PG_URL.to_string());

@@ -517,6 +517,89 @@ impl AdminUsersStore {
         Ok(UpdateOutcome::Updated(updated))
     }
 
+    pub async fn find_user_dto_by_email(
+        &self,
+        tenant_id: &str,
+        email: &str,
+    ) -> Result<Option<AdminUserDto>, AuthError> {
+        Ok(self
+            .find_user_by_email(tenant_id, email)
+            .await?
+            .map(|row| AdminUserDto::from_row(&row)))
+    }
+
+    /// Crea el primer administrador de forma idempotente: si el correo ya existe
+    /// en el tenant no modifica rol, estado ni hash de contraseña.
+    pub async fn ensure_admin(
+        &self,
+        tenant_id: &str,
+        email: &str,
+        name: &str,
+        password_hash: &str,
+    ) -> Result<(AdminUserDto, bool), AuthError> {
+        let pg_guard = self.pg.lock().await;
+        if let Some(client) = pg_guard.as_ref() {
+            let inserted = client
+                .query_opt(
+                    "INSERT INTO admin_users (tenant_id, email, name, role, active, password_hash)
+                     VALUES ($1, $2, $3, 'admin', TRUE, $4)
+                     ON CONFLICT DO NOTHING
+                     RETURNING id, tenant_id, email, name, role, active, password_hash,
+                               created_at::text, last_login_at::text",
+                    &[&tenant_id, &email, &name, &password_hash],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            if let Some(row) = inserted {
+                return Ok((AdminUserDto::from_row(&row_to_user(&row)?), true));
+            }
+            let existing = client
+                .query_opt(
+                    "SELECT id, tenant_id, email, name, role, active, password_hash,
+                            created_at::text, last_login_at::text
+                     FROM admin_users
+                     WHERE tenant_id = $1 AND lower(email) = lower($2)
+                     LIMIT 1",
+                    &[&tenant_id, &email],
+                )
+                .await
+                .map_err(Self::db_error)?;
+            return match existing {
+                Some(row) => Ok((AdminUserDto::from_row(&row_to_user(&row)?), false)),
+                None => Err(AuthError::internal(
+                    "users_store_error",
+                    "No se pudo verificar el administrador existente.",
+                )),
+            };
+        }
+        drop(pg_guard);
+        if !self.allow_memory {
+            return Err(Self::unavailable());
+        }
+        let mut guard = self.memory.write().await;
+        if let Some(existing) = guard
+            .users
+            .iter()
+            .find(|u| u.tenant_id == tenant_id && u.email.eq_ignore_ascii_case(email))
+        {
+            return Ok((AdminUserDto::from_row(existing), false));
+        }
+        let id = guard.users.iter().map(|u| u.id).max().unwrap_or(0) + 1;
+        let row = UserRow {
+            id,
+            tenant_id: tenant_id.to_string(),
+            email: email.to_string(),
+            name: name.to_string(),
+            role: AdminUserRole::Admin,
+            active: true,
+            password_hash: Some(password_hash.to_string()),
+            created_at: current_utc_timestamp(),
+            last_login_at: None,
+        };
+        guard.users.push(row.clone());
+        Ok((AdminUserDto::from_row(&row), true))
+    }
+
     pub async fn set_password(
         &self,
         tenant_id: &str,
@@ -852,7 +935,7 @@ fn parse_user_id(raw: &str) -> Result<i64, AuthError> {
     Ok(id)
 }
 
-fn normalize_name(raw: &str) -> Result<String, AuthError> {
+pub(crate) fn normalize_name(raw: &str) -> Result<String, AuthError> {
     let name = raw.trim();
     if name.is_empty() {
         return Err(AuthError::bad_request(
@@ -869,7 +952,7 @@ fn normalize_name(raw: &str) -> Result<String, AuthError> {
     Ok(name.to_string())
 }
 
-fn normalize_email(raw: &str) -> Result<String, AuthError> {
+pub(crate) fn normalize_email(raw: &str) -> Result<String, AuthError> {
     let email = raw.trim().to_ascii_lowercase();
     if email.is_empty() || email.len() > MAX_EMAIL_LEN {
         return Err(AuthError::bad_request(
@@ -918,7 +1001,7 @@ fn normalize_email(raw: &str) -> Result<String, AuthError> {
     Ok(email)
 }
 
-fn validate_password(password: &str) -> Result<(), AuthError> {
+pub(crate) fn validate_password(password: &str) -> Result<(), AuthError> {
     if password.chars().count() < MIN_PASSWORD_CHARS {
         return Err(AuthError::bad_request(
             "weak_password",
@@ -934,7 +1017,7 @@ fn validate_password(password: &str) -> Result<(), AuthError> {
     Ok(())
 }
 
-async fn hash_password(password: String) -> Result<String, AuthError> {
+pub(crate) async fn hash_password(password: String) -> Result<String, AuthError> {
     tokio::task::spawn_blocking(move || bcrypt::hash(password, BCRYPT_COST))
         .await
         .map_err(|_| AuthError::internal("hash_failed", "No se pudo proteger la contraseña."))?
@@ -1438,6 +1521,39 @@ mod tests {
             .is_none());
     }
 
+    #[tokio::test]
+    async fn memory_bootstrap_admin_is_idempotent() {
+        let store = AdminUsersStore::new(true);
+        let tenant = "micelia";
+        let (first, created) = store
+            .ensure_admin(tenant, "owner@micelia.cl", "Dueño", "hash-bootstrap")
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(first.role, AdminUserRole::Admin);
+        assert!(first.active);
+        assert!(store
+            .find_user_dto_by_email(tenant, "OWNER@micelia.cl")
+            .await
+            .unwrap()
+            .is_some());
+
+        let (second, created_again) = store
+            .ensure_admin(tenant, "owner@micelia.cl", "Otro Nombre", "hash-otro")
+            .await
+            .unwrap();
+        assert!(!created_again);
+        assert_eq!(second.id, first.id);
+        let row = store
+            .find_user_by_email(tenant, "owner@micelia.cl")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.password_hash.as_deref(), Some("hash-bootstrap"));
+        assert_eq!(row.name, "Dueño");
+        assert_eq!(row.role, AdminUserRole::Admin);
+    }
+
     /// Prueba real contra PostgreSQL efímero (en CI, service postgres).
     /// Sin `MICELIA_TEST_DATABASE_URL` se omite para no exigir PostgreSQL local.
     #[tokio::test]
@@ -1452,9 +1568,17 @@ mod tests {
         };
         let setup = pg_client(&url).await;
         setup
+            .execute("SELECT pg_advisory_lock($1)", &[&130130_i64])
+            .await
+            .unwrap();
+        setup
             .batch_execute(include_str!("../../migrations/001_admin_users.sql"))
             .await
             .expect("aplicar migración de usuarios en PostgreSQL efímero");
+        setup
+            .execute("SELECT pg_advisory_unlock($1)", &[&130130_i64])
+            .await
+            .unwrap();
 
         let store_a = AdminUsersStore::with_pg(false, pg_client(&url).await);
         let store_b = AdminUsersStore::with_pg(false, pg_client(&url).await);
@@ -1594,5 +1718,28 @@ mod tests {
             .filter(|u| u.role == AdminUserRole::Admin && u.active)
             .count();
         assert_eq!(active_admins, 1, "debe quedar exactamente un admin activo");
+
+        // 4) Bootstrap idempotente del primer administrador en PostgreSQL.
+        let (owner, created) = store_a
+            .ensure_admin(&tenant, "owner@pg.test", "Dueño", "hash-bootstrap")
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(owner.role, AdminUserRole::Admin);
+        assert!(owner.active);
+        let (again, created_again) = store_b
+            .ensure_admin(&tenant, "owner@pg.test", "Otro", "hash-other")
+            .await
+            .unwrap();
+        assert!(!created_again);
+        assert_eq!(again.id, owner.id);
+        let owner_row = store_a
+            .find_user_by_email(&tenant, "owner@pg.test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner_row.password_hash.as_deref(), Some("hash-bootstrap"));
+        assert_eq!(owner_row.name, "Dueño");
+        assert_eq!(owner_row.role, AdminUserRole::Admin);
     }
 }
