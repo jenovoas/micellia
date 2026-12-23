@@ -10,8 +10,10 @@
  */
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { contentHash } from './asset-versioning.mjs';
 
 const dashboardDir = dirname(dirname(new URL(import.meta.url).pathname));
+const publicCssHash = contentHash(await readFile(join(dashboardDir, 'public.css')));
 const docsDir = join(dashboardDir, 'docs');
 const outputDir = join(dashboardDir, 'articulos');
 const siteUrl = (process.env.SITE_URL || 'https://micelia.pinguinoseguro.cl').replace(/\/$/, '');
@@ -110,7 +112,7 @@ function articleTemplate({ title, description, content, canonical, category }) {
     <meta property="og:title" content="${escapeHtml(title)}">
     <meta property="og:description" content="${escapeHtml(description)}">
     <meta property="og:url" content="${canonical}">
-    <link rel="stylesheet" href="${basePath}/public.css?v=2">
+    <link rel="stylesheet" href="${basePath}/public.css?v=${publicCssHash}">
     <style>
         .seo-article { max-width: 880px; margin: 0 auto; padding: 7rem 1.5rem 4rem; }
         .seo-article__meta { color: var(--accent-green-light); font-size: .9rem; }
