@@ -72,6 +72,11 @@ describe("Módulo Usuarios y accesos", () => {
         expect(createFirst).not.toBeNull();
         createFirst?.click();
         expect(document.getElementById("user-modal")?.hasAttribute("open")).toBe(true);
+        const temporaryRadio = document.querySelector<HTMLInputElement>(
+            'input[name="create-access-mode"][value="temporary"]',
+        );
+        expect(temporaryRadio?.checked).toBe(true);
+        expect((document.getElementById("create-password-field") as HTMLElement).hidden).toBe(false);
     });
 
     it("lista usuarios reales, filtra contra el contrato y limpia filtros", async () => {
@@ -142,6 +147,12 @@ describe("Módulo Usuarios y accesos", () => {
         fill("create-user-name", "Nuevo Usuario");
         fill("create-user-email", "nuevo@micelia.cl");
         (document.getElementById("create-user-role") as HTMLSelectElement).value = "technician";
+        const invitationRadio = document.querySelector<HTMLInputElement>(
+            'input[name="create-access-mode"][value="invitation"]',
+        );
+        invitationRadio!.checked = true;
+        invitationRadio!.dispatchEvent(new Event("change", { bubbles: true }));
+        expect((document.getElementById("create-password-field") as HTMLElement).hidden).toBe(true);
         submit("create-user-form");
         await flush();
 
@@ -252,6 +263,132 @@ describe("Módulo Usuarios y accesos", () => {
         const resetCall = fake.calls.find((call) => call.url === "/api/admin/users/u-1/reset-password");
         expect(resetCall?.method).toBe("POST");
         expect(resetCall?.body).toEqual({ mode: "temporary", temporary_password: "nueva-clave-1234" });
+        expect(resetDialog?.hasAttribute("open")).toBe(false);
+        expect(document.querySelector("#toast-region")?.textContent).toContain("Contraseña temporal actualizada");
+    });
+
+    it("avisa que no hubo correo y abre contraseña temporal directa para el usuario creado", async () => {
+        const created = { ...testUser, id: "u-3", email: "nuevo@micelia.cl", name: "Nuevo Usuario" };
+        const fake = createFakeFetch((call) => {
+            const path = call.url.split("?")[0];
+            if (path === "/api/admin/users" && call.method === "POST") {
+                return jsonResponse({ user: created, invitation_sent: false }, 201);
+            }
+            if (path === "/api/admin/users/u-3/reset-password" && call.method === "POST") {
+                return jsonResponse({ user_id: "u-3", mode: "temporary", status: "updated" });
+            }
+            if (path === "/api/admin/users" && call.method === "GET") {
+                return jsonResponse({ users: [testUser, created] });
+            }
+            return defaultHandler()(call);
+        });
+        await startApp(fake);
+        navigateTo("usuarios");
+        await flush();
+
+        (document.getElementById("btn-new-user") as HTMLButtonElement).click();
+        fill("create-user-name", "Nuevo Usuario");
+        fill("create-user-email", "nuevo@micelia.cl");
+        (document.getElementById("create-user-role") as HTMLSelectElement).value = "technician";
+        const invitationRadio = document.querySelector<HTMLInputElement>(
+            'input[name="create-access-mode"][value="invitation"]',
+        );
+        invitationRadio!.checked = true;
+        invitationRadio!.dispatchEvent(new Event("change", { bubbles: true }));
+        submit("create-user-form");
+        await flush();
+
+        const createCall = fake.calls.find((call) => call.method === "POST" && call.url === "/api/admin/users");
+        expect(createCall?.body).toEqual({
+            name: "Nuevo Usuario",
+            email: "nuevo@micelia.cl",
+            role: "technician",
+            send_invitation: true,
+        });
+        expect(document.querySelectorAll("#toast-region .toast--success")).toHaveLength(0);
+        const status = document.getElementById("users-action-status");
+        expect(status?.hidden).toBe(false);
+        expect(status?.getAttribute("role")).toBe("status");
+        expect(status?.textContent).toContain("Correo no disponible: usa una contraseña temporal");
+        expect(status?.textContent).toContain("sin correo enviado");
+        expect(status?.textContent).toContain("nuevo@micelia.cl");
+
+        const directAction = status?.querySelector<HTMLButtonElement>(
+            '[data-action="assign-temporary-password"][data-user-id="u-3"]',
+        );
+        expect(directAction).not.toBeNull();
+        directAction?.click();
+        const resetDialog = document.getElementById("reset-password-modal");
+        expect(resetDialog?.hasAttribute("open")).toBe(true);
+        expect(document.getElementById("reset-user-email")?.textContent).toBe("nuevo@micelia.cl");
+        const temporaryRadio = document.querySelector<HTMLInputElement>(
+            'input[name="reset-mode"][value="temporary"]',
+        );
+        expect(temporaryRadio?.checked).toBe(true);
+        expect((document.getElementById("reset-password-field") as HTMLElement).hidden).toBe(false);
+        expect(document.getElementById("reset-password-submit")?.textContent).toBe("Guardar contraseña");
+        expect(document.activeElement).toBe(document.getElementById("reset-password-value"));
+
+        fill("reset-password-value", "clave-temporal-1234");
+        submit("reset-password-form");
+        await flush();
+
+        const resetCall = fake.calls.find((call) => call.url === "/api/admin/users/u-3/reset-password");
+        expect(resetCall?.body).toEqual({ mode: "temporary", temporary_password: "clave-temporal-1234" });
+        expect(resetDialog?.hasAttribute("open")).toBe(false);
+        expect(document.querySelector("#toast-region")?.textContent).toContain("Contraseña temporal actualizada");
+        expect(status?.hidden).toBe(true);
+    });
+
+    it("ante pending_delivery no muestra éxito de correo y cambia a contraseña temporal en el mismo diálogo", async () => {
+        const fake = createFakeFetch((call) => {
+            const path = call.url.split("?")[0];
+            if (path === "/api/admin/users/u-1/reset-password" && call.method === "POST") {
+                const body = call.body as { mode?: string };
+                if (body.mode === "email") {
+                    return jsonResponse({ user_id: "u-1", mode: "email", status: "pending_delivery" });
+                }
+                return jsonResponse({ user_id: "u-1", mode: "temporary", status: "updated" });
+            }
+            if (path === "/api/admin/users") return jsonResponse({ users: [testUser] });
+            return defaultHandler()(call);
+        });
+        await startApp(fake);
+        navigateTo("usuarios");
+        await flush();
+
+        document
+            .querySelector<HTMLButtonElement>('[data-action="reset-user-password"][data-user-id="u-1"]')
+            ?.click();
+        const resetDialog = document.getElementById("reset-password-modal");
+        expect(resetDialog?.hasAttribute("open")).toBe(true);
+        submit("reset-password-form");
+        await flush();
+
+        expect(fake.calls.find((call) => call.url === "/api/admin/users/u-1/reset-password")?.body).toEqual({
+            mode: "email",
+        });
+        expect(resetDialog?.hasAttribute("open")).toBe(true);
+        expect(document.querySelectorAll("#toast-region .toast--success")).toHaveLength(0);
+        const status = document.getElementById("reset-password-status");
+        expect(status?.hidden).toBe(false);
+        expect(status?.getAttribute("role")).toBe("status");
+        expect(status?.textContent).toContain("Correo no disponible: usa una contraseña temporal");
+        const temporaryRadio = document.querySelector<HTMLInputElement>(
+            'input[name="reset-mode"][value="temporary"]',
+        );
+        expect(temporaryRadio?.checked).toBe(true);
+        expect((document.getElementById("reset-password-field") as HTMLElement).hidden).toBe(false);
+        expect(document.getElementById("reset-password-submit")?.textContent).toBe("Guardar contraseña");
+        expect(document.activeElement).toBe(document.getElementById("reset-password-value"));
+
+        fill("reset-password-value", "nueva-clave-1234");
+        submit("reset-password-form");
+        await flush();
+
+        const resetCalls = fake.calls.filter((call) => call.url === "/api/admin/users/u-1/reset-password");
+        expect(resetCalls).toHaveLength(2);
+        expect(resetCalls[1]?.body).toEqual({ mode: "temporary", temporary_password: "nueva-clave-1234" });
         expect(resetDialog?.hasAttribute("open")).toBe(false);
         expect(document.querySelector("#toast-region")?.textContent).toContain("Contraseña temporal actualizada");
     });

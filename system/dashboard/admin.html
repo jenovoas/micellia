@@ -329,6 +329,7 @@
                             <button id="users-clear-filters" class="btn btn--text" type="button">Limpiar</button>
                         </form>
                         <p id="users-summary" class="summary-line" aria-live="polite"></p>
+                        <div id="users-action-status" class="users-status" role="status" aria-live="polite" aria-atomic="true" hidden></div>
                         <div id="users-content" aria-live="polite"></div>
                     </div>
                 </section>
@@ -474,13 +475,14 @@
                 </div>
                 <fieldset class="fieldset">
                     <legend>Forma de acceso inicial</legend>
+                    <p id="create-access-hint" class="field-hint">Correo no disponible en este entorno. Se recomienda definir una contraseña temporal y compartirla por un canal seguro.</p>
                     <label class="radio-row">
-                        <input type="radio" name="create-access-mode" value="invitation" checked>
-                        <span><strong>Enviar invitación por correo</strong><small>El usuario define su contraseña desde el enlace.</small></span>
+                        <input type="radio" name="create-access-mode" value="temporary" checked aria-describedby="create-access-hint">
+                        <span><strong>Definir contraseña temporal (recomendado)</strong><small>Se comparte por un canal seguro y se cambia al ingresar.</small></span>
                     </label>
                     <label class="radio-row">
-                        <input type="radio" name="create-access-mode" value="temporary">
-                        <span><strong>Definir contraseña temporal</strong><small>Se comparte por un canal seguro y se cambia al ingresar.</small></span>
+                        <input type="radio" name="create-access-mode" value="invitation" aria-describedby="create-access-hint">
+                        <span><strong>Solicitar invitación por correo</strong><small>Sin envío real mientras no haya correo configurado; podrás asignar una contraseña temporal después.</small></span>
                     </label>
                 </fieldset>
                 <div id="create-password-field" class="field" hidden>
@@ -549,14 +551,16 @@
             <div class="modal__body">
                 <input id="reset-user-id" type="hidden">
                 <div id="reset-password-alert" class="alert alert--danger" role="alert" hidden></div>
+                <div id="reset-password-status" class="alert alert--warning" role="status" aria-live="polite" hidden></div>
                 <fieldset class="fieldset">
                     <legend>Método de restablecimiento</legend>
+                    <p id="reset-mode-hint" class="field-hint">Correo no disponible en este entorno. Si solicitas correo, podrás cambiar a contraseña temporal en este mismo diálogo.</p>
                     <label class="radio-row">
-                        <input type="radio" name="reset-mode" value="email" checked>
-                        <span><strong>Enviar enlace por correo</strong><small>El usuario recibe un enlace para crear una contraseña nueva.</small></span>
+                        <input type="radio" name="reset-mode" value="email" checked aria-describedby="reset-mode-hint">
+                        <span><strong>Solicitar restablecimiento por correo</strong><small>El servidor registra la solicitud; sin envío real si no hay correo configurado.</small></span>
                     </label>
                     <label class="radio-row">
-                        <input type="radio" name="reset-mode" value="temporary">
+                        <input type="radio" name="reset-mode" value="temporary" aria-describedby="reset-mode-hint">
                         <span><strong>Definir contraseña temporal</strong><small>Establécela ahora y compártela por un canal seguro.</small></span>
                     </label>
                 </fieldset>
