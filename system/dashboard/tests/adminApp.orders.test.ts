@@ -42,8 +42,9 @@ describe("Resumen, pedidos y ledger con datos reales", () => {
         expect(overview).toContain("Procesando: 2 · Entregado: 1");
         expect(overview).toContain("Íntegra");
         expect(overview).toContain("5 eventos en el ledger · 3 pedidos verificados");
-        expect(overview).toContain("Pendiente PIN-123");
-        expect(overview).toContain("HTTP 404");
+        expect(overview).toContain("No disponible");
+        expect(overview).toContain("La gestión de usuarios no está disponible en este momento.");
+        expect(overview).not.toMatch(/PIN-|Forja|Iris|Vera|Max|contrato borrador/i);
         expect(overview).not.toContain("Usuarios de ejemplo");
     });
 
@@ -62,7 +63,7 @@ describe("Resumen, pedidos y ledger con datos reales", () => {
         expect(overview).toContain("Base de datos no disponible");
         expect(overview).toContain("Sin acceso");
         expect(overview).toContain("Error interno");
-        expect(overview).not.toContain("Pendiente PIN-123");
+        expect(overview).not.toContain("La gestión de usuarios no está disponible en este momento.");
     });
 
     it("lista pedidos reales, filtra y actualiza estado con PUT", async () => {
@@ -224,6 +225,6 @@ describe("Resumen, pedidos y ledger con datos reales", () => {
         const overview = document.getElementById("overview-content")?.textContent ?? "";
         expect(overview).toContain("Usuarios y accesos");
         expect(overview).toContain("Cuentas registradas en micelia.");
-        expect(overview).not.toContain("Pendiente PIN-123");
+        expect(overview).not.toMatch(/PIN-|Forja|Iris|Vera|Max|contrato borrador/i);
     });
 });

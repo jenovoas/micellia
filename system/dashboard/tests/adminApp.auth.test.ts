@@ -28,7 +28,7 @@ describe("Acceso y guard de sesión", () => {
         expect(hidden(document.getElementById("admin-shell"))).toBe(true);
     });
 
-    it("prepara el ingreso propio y muestra honestamente que PIN-123 aún no responde", async () => {
+    it("prepara el ingreso propio y muestra un aviso claro si el servicio aún no responde", async () => {
         const fake = createFakeFetch((call) => {
             if (call.url === "/api/admin/auth/login") {
                 return jsonResponse({ message: "No encontrado" }, 404);
@@ -50,7 +50,9 @@ describe("Acceso y guard de sesión", () => {
         expect(loginCall?.body).toEqual({ email: "equipo@micelia.cl", password: "clave-super-segura-123" });
         const error = document.getElementById("staff-login-error");
         expect(hidden(error)).toBe(false);
-        expect(error?.textContent).toContain("PIN-123");
+        expect(error?.textContent).toContain("El ingreso de administración no está disponible en este momento");
+        expect(error?.textContent).toContain("Intenta nuevamente en unos minutos");
+        expect(error?.textContent).not.toMatch(/PIN-|Forja|Iris|Vera|Max|contrato borrador/i);
         expect(password.value).toBe("");
         expect(hidden(document.getElementById("admin-shell"))).toBe(true);
         expect(document.querySelectorAll("#toast-region .toast")).toHaveLength(0);

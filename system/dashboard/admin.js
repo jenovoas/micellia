@@ -280,12 +280,6 @@
       return normalizeResetResponse(raw, id, body);
     }
   };
-  var ADMIN_USERS_ENDPOINTS = {
-    list: "GET /api/admin/users?search=&role=&status=",
-    create: "POST /api/admin/users",
-    update: "PATCH /api/admin/users/:id",
-    resetPassword: "POST /api/admin/users/:id/reset-password"
-  };
 
   // src/services/adminApi.ts
   var ORDER_STATUSES = [
@@ -330,7 +324,7 @@
       }
       return raw;
     }
-    /** Borrador de ingreso propio de administración; PIN-123 lo implementará en backend. */
+    /** Inicia el ingreso propio de administración con correo y contraseña. */
     async staffLogin(payload, signal) {
       const email = payload.email.trim();
       if (email === "" || !email.includes("@")) {
@@ -525,14 +519,9 @@
   }
   function pendingBackendText(error) {
     if (isMissingEndpoint(error)) {
-      const status = error instanceof ApiError ? error.status : 0;
       return {
-        value: "Pendiente PIN-123",
-        detail: [
-          "El endpoint ",
-          h("code", { text: "GET /api/admin/users" }),
-          ` respondió HTTP ${status}.`
-        ]
+        value: "No disponible",
+        detail: ["La gestión de usuarios no está disponible en este momento. Intenta nuevamente en unos minutos."]
       };
     }
     if (isServiceUnavailable(error)) {
@@ -1311,7 +1300,7 @@
     staffLoginErrorMessage(error) {
       if (error instanceof ApiError) {
         if (error.status === 404 || error.status === 405 || error.status === 501) {
-          return "El ingreso propio de administración aún no está activo en el servidor (PIN-123). Usa tu cuenta del portal.";
+          return "El ingreso de administración no está disponible en este momento. Intenta nuevamente en unos minutos o usa tu cuenta del portal.";
         }
         if (error.status === 401) return "Correo o contraseña incorrectos.";
         if (error.status === 403) return "Tu cuenta no tiene permiso para ingresar al panel.";
@@ -1753,24 +1742,9 @@
             renderNotice({
               tone: "pending",
               iconName: "icon-lock",
-              title: "El backend de usuarios aún no está activo",
-              body: [
-                "La consulta a ",
-                h("code", { text: "GET /api/admin/users" }),
-                ` respondió HTTP ${error.status}. `,
-                "El panel ya está listo con el contrato borrador de PIN-123 y mostrará los usuarios reales cuando Forja active los endpoints. ",
-                "No hay usuarios de ejemplo ni altas, cambios o contraseñas simuladas."
-              ],
-              actions: [this.retryUsersButton()],
-              details: {
-                summary: "Contrato que espera el panel",
-                items: [
-                  ADMIN_USERS_ENDPOINTS.list,
-                  ADMIN_USERS_ENDPOINTS.create,
-                  ADMIN_USERS_ENDPOINTS.update,
-                  ADMIN_USERS_ENDPOINTS.resetPassword
-                ]
-              }
+              title: "La gestión de usuarios no está disponible en este momento",
+              body: ["No se pudo consultar la lista de usuarios. Intenta nuevamente en unos minutos."],
+              actions: [this.retryUsersButton()]
             })
           );
           return;
@@ -2005,7 +1979,7 @@
     mutationErrorMessage(error, fallback) {
       if (error instanceof ApiError) {
         if (error.status === 404 || error.status === 405 || error.status === 501) {
-          return "El backend de usuarios aún no está activo (PIN-123).";
+          return "La gestión de usuarios no está disponible en este momento. Intenta nuevamente en unos minutos.";
         }
         if (error.status === 409) return "Ya existe un usuario con ese correo electrónico.";
         if (error.status === 403) return "No tienes permiso para realizar esta acción.";
