@@ -8,15 +8,18 @@ import {
 } from "./http";
 
 /**
- * Contrato borrador de administración de usuarios (PIN-123).
+ * Contrato de administración de usuarios del panel (PIN-123/PIN-130).
  *
- * Endpoints esperados bajo `baseUrl` (por defecto `/api/admin/users`):
+ * Endpoints bajo `baseUrl` (por defecto `/api/admin/users`):
  *  - GET    {baseUrl}?search=&role=&status=     -> { users: AdminUser[], total?: number }
- *  - POST   {baseUrl}                           -> { user: AdminUser, invitation_sent: boolean }
+ *  - POST   {baseUrl}                           -> { user: AdminUser, invitation_sent: false }
  *  - PATCH  {baseUrl}/:id                       -> { user: AdminUser }
- *  - POST   {baseUrl}/:id/reset-password        -> { user_id, mode, status: "sent" | "updated" | "pending_delivery" }
+ *  - POST   {baseUrl}/:id/reset-password        -> { user_id, mode, status: "pending_delivery" | "updated" }
  *
- * El backend Rust aún no expone estos endpoints; PIN-123 los implementará.
+ * Sin transporte de correo, el backend no afirma envíos: `invitation_sent` es
+ * `false` y el modo email responde `pending_delivery`. La UI lo comunica y
+ * orienta a usar contraseña temporal.
+ *
  * Si responden 404/405/501 el cliente lo clasifica como endpoint pendiente y la UI
  * muestra un estado honesto, sin datos de ejemplo.
  */
@@ -76,7 +79,7 @@ export type ResetPasswordPayload =
 export interface ResetPasswordResponse {
   user_id: string;
   mode: "email" | "temporary";
-  status: "sent" | "updated" | "pending_delivery";
+  status: "pending_delivery" | "updated";
 }
 
 export interface AdminUsersApiOptions {
@@ -162,7 +165,7 @@ function normalizeResetResponse(raw: unknown, userId: string, payload: ResetPass
     return {
       user_id: userId,
       mode: payload.mode,
-      status: payload.mode === "email" ? "sent" : "updated",
+      status: payload.mode === "email" ? "pending_delivery" : "updated",
     };
   }
   if (!isRecord(raw)) {
@@ -170,10 +173,10 @@ function normalizeResetResponse(raw: unknown, userId: string, payload: ResetPass
   }
   const mode = raw.mode === "email" || raw.mode === "temporary" ? raw.mode : payload.mode;
   const status =
-    raw.status === "sent" || raw.status === "updated" || raw.status === "pending_delivery"
+    raw.status === "pending_delivery" || raw.status === "updated"
       ? raw.status
       : mode === "email"
-        ? "sent"
+        ? "pending_delivery"
         : "updated";
   return {
     user_id: typeof raw.user_id === "string" || typeof raw.user_id === "number" ? String(raw.user_id) : userId,

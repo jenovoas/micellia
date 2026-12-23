@@ -162,14 +162,14 @@
       return {
         user_id: userId,
         mode: payload.mode,
-        status: payload.mode === "email" ? "sent" : "updated"
+        status: payload.mode === "email" ? "pending_delivery" : "updated"
       };
     }
     if (!isRecord(raw)) {
       throw new ApiError(502, "Respuesta de restablecimiento inválida.", "server", "invalid_response");
     }
     const mode = raw.mode === "email" || raw.mode === "temporary" ? raw.mode : payload.mode;
-    const status = raw.status === "sent" || raw.status === "updated" || raw.status === "pending_delivery" ? raw.status : mode === "email" ? "sent" : "updated";
+    const status = raw.status === "pending_delivery" || raw.status === "updated" ? raw.status : mode === "email" ? "pending_delivery" : "updated";
     return {
       user_id: typeof raw.user_id === "string" || typeof raw.user_id === "number" ? String(raw.user_id) : userId,
       mode,
