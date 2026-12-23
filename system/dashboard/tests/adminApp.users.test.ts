@@ -23,7 +23,7 @@ function submit(id: string): void {
 }
 
 describe("Módulo Usuarios y accesos", () => {
-    it("muestra un estado honesto de PIN-123 cuando el backend responde 404, sin filas ni toasts falsos", async () => {
+    it("muestra un aviso claro cuando la gestión de usuarios responde 404, sin filas ni toasts falsos", async () => {
         const fake = createFakeFetch((call) => {
             if (call.url.split("?")[0] === "/api/admin/users") {
                 return jsonResponse({ message: "Not Found" }, 404);
@@ -37,9 +37,9 @@ describe("Módulo Usuarios y accesos", () => {
         const content = document.getElementById("users-content");
         expect(content?.querySelector(".notice--pending")).not.toBeNull();
         const text = content?.textContent ?? "";
-        expect(text).toContain("PIN-123");
-        expect(text).toContain("HTTP 404");
-        expect(text).toContain("No hay usuarios de ejemplo");
+        expect(text).toContain("La gestión de usuarios no está disponible en este momento");
+        expect(text).toContain("Intenta nuevamente en unos minutos");
+        expect(text).not.toMatch(/PIN-|Forja|Iris|Vera|Max|contrato borrador|backend|endpoint|HTTP/i);
         expect(content?.querySelectorAll("tbody tr")).toHaveLength(0);
         expect(content?.textContent).not.toContain("@micelia.cl");
         expect((document.getElementById("users-filter-form") as HTMLFormElement).hidden).toBe(true);
@@ -53,10 +53,7 @@ describe("Módulo Usuarios y accesos", () => {
         await flush();
         const callsAfter = fake.calls.filter((call) => call.url.split("?")[0] === "/api/admin/users").length;
         expect(callsAfter).toBe(callsBefore + 1);
-
-        const details = content?.querySelector(".notice__details");
-        expect(details?.textContent).toContain("GET /api/admin/users");
-        expect(details?.textContent).toContain("PATCH /api/admin/users/:id");
+        expect(content?.querySelector(".notice__details")).toBeNull();
     });
 
     it("distingue el estado vacío real del estado pendiente", async () => {
@@ -79,7 +76,7 @@ describe("Módulo Usuarios y accesos", () => {
         expect((document.getElementById("create-password-field") as HTMLElement).hidden).toBe(false);
     });
 
-    it("lista usuarios reales, filtra contra el contrato y limpia filtros", async () => {
+    it("lista usuarios reales, filtra y limpia filtros", async () => {
         const allUsers = [testUser, secondUser];
         const fake = createFakeFetch((call) => {
             const path = call.url.split("?")[0];

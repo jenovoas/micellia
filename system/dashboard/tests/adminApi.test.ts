@@ -26,7 +26,7 @@ describe("AdminApi", () => {
         expect((error as ApiError).status).toBe(401);
     });
 
-    it("envía el borrador de ingreso propio a /api/admin/auth/login", async () => {
+    it("envía el ingreso propio a /api/admin/auth/login", async () => {
         const fake = createFakeFetch(() => jsonResponse({ status: "ok" }));
         const api = new AdminApi({ fetchImpl: fake.fetchImpl });
 

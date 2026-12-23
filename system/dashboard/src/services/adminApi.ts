@@ -96,7 +96,7 @@ export class AdminApi {
     return raw as unknown as AuthSession;
   }
 
-  /** Borrador de ingreso propio de administración; PIN-123 lo implementará en backend. */
+  /** Inicia el ingreso propio de administración con correo y contraseña. */
   async staffLogin(payload: StaffLoginPayload, signal?: AbortSignal): Promise<unknown> {
     const email = payload.email.trim();
     if (email === "" || !email.includes("@")) {

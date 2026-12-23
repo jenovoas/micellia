@@ -90,14 +90,9 @@ function errorDetail(error: unknown): string {
 
 function pendingBackendText(error: unknown): { value: string; detail: (Node | string)[] } {
   if (isMissingEndpoint(error)) {
-    const status = error instanceof ApiError ? error.status : 0;
     return {
-      value: "Pendiente PIN-123",
-      detail: [
-        "El endpoint ",
-        h("code", { text: "GET /api/admin/users" }),
-        ` respondió HTTP ${status}.`,
-      ],
+      value: "No disponible",
+      detail: ["La gestión de usuarios no está disponible en este momento. Intenta nuevamente en unos minutos."],
     };
   }
   if (isServiceUnavailable(error)) {

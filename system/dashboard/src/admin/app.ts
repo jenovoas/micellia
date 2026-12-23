@@ -1,6 +1,5 @@
 import {
     ADMIN_USER_ROLES,
-    ADMIN_USERS_ENDPOINTS,
     AdminUsersApi,
     type AdminUser,
     type AdminUserRole,
@@ -518,7 +517,7 @@ export class AdminApp {
     private staffLoginErrorMessage(error: unknown): string {
         if (error instanceof ApiError) {
             if (error.status === 404 || error.status === 405 || error.status === 501) {
-                return "El ingreso propio de administración aún no está activo en el servidor (PIN-123). Usa tu cuenta del portal.";
+                return "El ingreso de administración no está disponible en este momento. Intenta nuevamente en unos minutos o usa tu cuenta del portal.";
             }
             if (error.status === 401) return "Correo o contraseña incorrectos.";
             if (error.status === 403) return "Tu cuenta no tiene permiso para ingresar al panel.";
@@ -1023,24 +1022,9 @@ export class AdminApp {
                     renderNotice({
                         tone: "pending",
                         iconName: "icon-lock",
-                        title: "El backend de usuarios aún no está activo",
-                        body: [
-                            "La consulta a ",
-                            h("code", { text: "GET /api/admin/users" }),
-                            ` respondió HTTP ${error.status}. `,
-                            "El panel ya está listo con el contrato borrador de PIN-123 y mostrará los usuarios reales cuando Forja active los endpoints. ",
-                            "No hay usuarios de ejemplo ni altas, cambios o contraseñas simuladas.",
-                        ],
+                        title: "La gestión de usuarios no está disponible en este momento",
+                        body: ["No se pudo consultar la lista de usuarios. Intenta nuevamente en unos minutos."],
                         actions: [this.retryUsersButton()],
-                        details: {
-                            summary: "Contrato que espera el panel",
-                            items: [
-                                ADMIN_USERS_ENDPOINTS.list,
-                                ADMIN_USERS_ENDPOINTS.create,
-                                ADMIN_USERS_ENDPOINTS.update,
-                                ADMIN_USERS_ENDPOINTS.resetPassword,
-                            ],
-                        },
                     }),
                 );
                 return;
@@ -1302,7 +1286,7 @@ export class AdminApp {
     private mutationErrorMessage(error: unknown, fallback: string): string {
         if (error instanceof ApiError) {
             if (error.status === 404 || error.status === 405 || error.status === 501) {
-                return "El backend de usuarios aún no está activo (PIN-123).";
+                return "La gestión de usuarios no está disponible en este momento. Intenta nuevamente en unos minutos.";
             }
             if (error.status === 409) return "Ya existe un usuario con ese correo electrónico.";
             if (error.status === 403) return "No tienes permiso para realizar esta acción.";

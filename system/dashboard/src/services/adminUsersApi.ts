@@ -8,7 +8,7 @@ import {
 } from "./http";
 
 /**
- * Contrato de administración de usuarios del panel (PIN-123/PIN-130).
+ * Contrato de administración de usuarios del panel.
  *
  * Endpoints bajo `baseUrl` (por defecto `/api/admin/users`):
  *  - GET    {baseUrl}?search=&role=&status=     -> { users: AdminUser[], total?: number }
