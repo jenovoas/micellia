@@ -240,3 +240,9 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f system/migrations/001_admin_users.sql
 - `make -C system test` (incluye pruebas de rol admin vs. resto, 403/401,
   aislamiento por tenant, validación DTO, 409 por duplicado, contraseñas nunca
   expuestas, protección del último admin, restablecimiento y sesión local).
+- Prueba de concurrencia PostgreSQL: con `MICELIA_TEST_DATABASE_URL` definido,
+  `cargo test` aplica `system/migrations/001_admin_users.sql` en una base efímera
+  y valida PATCH parciales concurrentes, la carrera login/reset y la guarda
+  `last_admin` con dos conexiones. En CI el job Rust levanta un service
+  `postgres:16-alpine`; sin la variable, esa prueba se omite y el resto corre
+  contra `MemoryStore`.

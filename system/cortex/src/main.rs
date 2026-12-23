@@ -238,6 +238,24 @@ async fn main() {
             .map(|o| o.trim_end_matches('/').to_string())
             .filter(|o| portal::valid_base(o))
     });
+    let admin_users = if pg_client.is_some() {
+        match tokio_postgres::connect(&pg_url, tokio_postgres::NoTls).await {
+            Ok((client, connection)) => {
+                tokio::spawn(async move {
+                    if let Err(e) = connection.await {
+                        eprintln!("Error de conexión en Postgres (usuarios admin): {}", e);
+                    }
+                });
+                AdminUsersStore::with_pg(allow_memory_users, client)
+            }
+            Err(_) => {
+                eprintln!("AVISO: No se pudo abrir la conexión dedicada de usuarios del panel; /api/admin/users responderá 503.");
+                AdminUsersStore::new(allow_memory_users)
+            }
+        }
+    } else {
+        AdminUsersStore::new(allow_memory_users)
+    };
 
     let app_state = Arc::new(AppState {
         chambers: RwLock::new(initial_chambers),
@@ -249,7 +267,7 @@ async fn main() {
         jwt_issuer,
         portal,
         store_origin,
-        admin_users: AdminUsersStore::new(allow_memory_users),
+        admin_users,
         default_tenant_id,
         allow_memory_orders: std::env::var("MICELIA_ALLOW_MEMORY_ORDERS").is_ok_and(|v| v == "1"),
         memory_orders: RwLock::new(HashMap::new()),
@@ -780,11 +798,7 @@ async fn portal_logout(
                 }
             }
         } else {
-            revoked = state
-                .admin_users
-                .revoke_session(state.pg_client.as_ref(), &token)
-                .await
-                .is_ok();
+            revoked = state.admin_users.revoke_session(&token).await.is_ok();
         }
     }
     let status = if revoked {
