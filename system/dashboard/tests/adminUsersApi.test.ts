@@ -143,6 +143,26 @@ describe("AdminUsersApi · altas, edición y contraseña", () => {
         });
     });
 
+    it("conserva invitation_sent false cuando el backend no envió correo", async () => {
+        const fake = createFakeFetch(() => jsonResponse({ user: ana, invitation_sent: false }, 201));
+        const api = new AdminUsersApi({ fetchImpl: fake.fetchImpl });
+
+        const result = await api.createUser({
+            name: "Ana Pérez",
+            email: "ana@micelia.cl",
+            role: "employee",
+            send_invitation: true,
+        });
+
+        expect(result).toEqual({ user: ana, invitation_sent: false });
+        expect(fake.calls[0]?.body).toEqual({
+            name: "Ana Pérez",
+            email: "ana@micelia.cl",
+            role: "employee",
+            send_invitation: true,
+        });
+    });
+
     it("envía contraseña temporal cuando no hay invitación", async () => {
         const fake = createFakeFetch(() => jsonResponse({ user: ana }, 201));
         const api = new AdminUsersApi({ fetchImpl: fake.fetchImpl });
@@ -225,6 +245,18 @@ describe("AdminUsersApi · altas, edición y contraseña", () => {
             mode: "temporary",
             temporary_password: "clave-temporal-1234",
         });
+    });
+
+    it("conserva status pending_delivery al restablecer por correo sin envío real", async () => {
+        const fake = createFakeFetch(() =>
+            jsonResponse({ user_id: "u-1", mode: "email", status: "pending_delivery" }),
+        );
+        const api = new AdminUsersApi({ fetchImpl: fake.fetchImpl });
+
+        const result = await api.resetPassword("u-1", { mode: "email" });
+
+        expect(result).toEqual({ user_id: "u-1", mode: "email", status: "pending_delivery" });
+        expect(fake.calls[0]?.body).toEqual({ mode: "email" });
     });
 
     it("rechaza contraseña temporal corta", async () => {

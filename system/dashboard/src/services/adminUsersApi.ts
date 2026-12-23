@@ -12,9 +12,9 @@ import {
  *
  * Endpoints esperados bajo `baseUrl` (por defecto `/api/admin/users`):
  *  - GET    {baseUrl}?search=&role=&status=     -> { users: AdminUser[], total?: number }
- *  - POST   {baseUrl}                           -> { user: AdminUser, invitation_sent?: boolean }
+ *  - POST   {baseUrl}                           -> { user: AdminUser, invitation_sent: boolean }
  *  - PATCH  {baseUrl}/:id                       -> { user: AdminUser }
- *  - POST   {baseUrl}/:id/reset-password        -> { user_id, mode, status }
+ *  - POST   {baseUrl}/:id/reset-password        -> { user_id, mode, status: "sent" | "updated" | "pending_delivery" }
  *
  * El backend Rust aún no expone estos endpoints; PIN-123 los implementará.
  * Si responden 404/405/501 el cliente lo clasifica como endpoint pendiente y la UI
@@ -57,7 +57,7 @@ export interface CreateUserPayload {
 
 export interface CreateUserResponse {
   user: AdminUser;
-  invitation_sent?: boolean;
+  invitation_sent: boolean;
 }
 
 export interface UpdateUserPayload {
@@ -76,7 +76,7 @@ export type ResetPasswordPayload =
 export interface ResetPasswordResponse {
   user_id: string;
   mode: "email" | "temporary";
-  status: "sent" | "updated";
+  status: "sent" | "updated" | "pending_delivery";
 }
 
 export interface AdminUsersApiOptions {
@@ -144,11 +144,12 @@ function normalizeUserList(raw: unknown): ListUsersResponse {
 
 function normalizeCreateResponse(raw: unknown): CreateUserResponse {
   if (isRecord(raw) && "user" in raw) {
-    const response: CreateUserResponse = { user: normalizeUser(raw.user) };
-    if (typeof raw.invitation_sent === "boolean") response.invitation_sent = raw.invitation_sent;
-    return response;
+    return {
+      user: normalizeUser(raw.user),
+      invitation_sent: raw.invitation_sent === true,
+    };
   }
-  return { user: normalizeUser(raw) };
+  return { user: normalizeUser(raw), invitation_sent: false };
 }
 
 function normalizeUpdateResponse(raw: unknown): UpdateUserResponse {
@@ -169,7 +170,7 @@ function normalizeResetResponse(raw: unknown, userId: string, payload: ResetPass
   }
   const mode = raw.mode === "email" || raw.mode === "temporary" ? raw.mode : payload.mode;
   const status =
-    raw.status === "sent" || raw.status === "updated"
+    raw.status === "sent" || raw.status === "updated" || raw.status === "pending_delivery"
       ? raw.status
       : mode === "email"
         ? "sent"
