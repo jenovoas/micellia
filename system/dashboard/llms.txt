@@ -1,0 +1,12 @@
+# Micelia
+> Cultivamos bienestar de forma sostenible y producimos hongo ostra de manera técnica y responsable.
+
+## Sitio
+- [Micelia](https://micelia.pinguinoseguro.cl/): Cultivamos bienestar de forma sostenible con hongo ostra.
+- [Biblioteca Micelia](https://micelia.pinguinoseguro.cl/biblioteca.html): Revista digital sobre hongos y su impacto en la vida y el planeta.
+
+## Recetas
+- [Tacos de Hongo Ostra Deshilachado](https://micelia.pinguinoseguro.cl/articulos/receta_tacos/): Receta de tacos preparados con hongo ostra deshilachado.
+
+## Cultivo
+- [Guía de autocultivo](https://micelia.pinguinoseguro.cl/articulos/guia_autocultivo/): Guía paso a paso para el autocultivo de hongos.
