@@ -106,12 +106,18 @@ function articleTemplate({ title, description, content, canonical, category }) {
     <title>${escapeHtml(title)} · Micelia</title>
     <meta name="description" content="${escapeHtml(description)}">
     <link rel="canonical" href="${canonical}">
+    <link rel="alternate" type="text/plain" href="${basePath}/llms.txt">
     <meta property="og:type" content="article">
     <meta property="og:locale" content="es_CL">
     <meta property="og:site_name" content="Micelia">
     <meta property="og:title" content="${escapeHtml(title)}">
     <meta property="og:description" content="${escapeHtml(description)}">
     <meta property="og:url" content="${canonical}">
+    <meta property="og:image" content="${siteBaseUrl}/logo.png">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="${escapeHtml(title)} · Micelia">
+    <meta name="twitter:description" content="${escapeHtml(description)}">
+    <meta name="twitter:image" content="${siteBaseUrl}/logo.png">
     <link rel="stylesheet" href="${basePath}/public.css?v=${publicCssHash}">
     <style>
         .seo-article { max-width: 880px; margin: 0 auto; padding: 7rem 1.5rem 4rem; }
@@ -144,11 +150,17 @@ for (const file of files) {
     const category = markdown.match(/^\*Categoría:\s*([^·*]+)/m)?.[1].trim() || 'Biblioteca Micelia';
     const plainText = markdown
         .replace(/^#.+$/gm, '')
+        .replace(/^\*Categoría:.*$/gmi, '')
+        .replace(/^\*Tiempo de lectura:.*$/gmi, '')
         .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
         .replace(/[`*_>#-]/g, '')
         .replace(/\s+/g, ' ')
         .trim();
-    const description = plainText.slice(0, 155).replace(/[,:;\-\s]+$/, '') + (plainText.length > 155 ? '…' : '');
+    const candidate = plainText.slice(0, 155).replace(/[,:;\-\s]+$/, '');
+    const unsafeDescription = /\b(?:RUT|precios?|pruebas?|piloto)\b|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:\+?56[\s-]?)?9[\s-]?\d{4}[\s-]?\d{4}/i;
+    const description = unsafeDescription.test(candidate)
+        ? `Artículo de Micelia: ${title}.`
+        : candidate + (plainText.length > 155 ? '…' : '');
     const slug = file.replace(/\.md$/, '');
     const canonical = `${siteBaseUrl}/articulos/${encodeURIComponent(slug)}/`;
     const directory = join(outputDir, slug);

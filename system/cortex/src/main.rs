@@ -441,6 +441,8 @@ fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
 
     let public_routes = Router::new()
         .route("/health", get(health_handler))
+        .route("/llms.txt", get(llms_txt_handler))
+        .route("/sitemap.xml", get(sitemap_handler))
         .route("/api/store/catalog", get(get_store_catalog))
         .route("/api/store/checkout", post(public_checkout))
         .route("/api/store/orders/:id", get(get_public_order_status))
@@ -456,6 +458,20 @@ fn build_app(state: Arc<AppState>, static_dir: String) -> Router {
         .fallback_service(tower_http::services::ServeDir::new(static_dir))
         .layer(axum::middleware::from_fn(apply_security_headers))
         .with_state(state)
+}
+
+async fn llms_txt_handler() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        include_str!("../../dashboard/llms.txt"),
+    )
+}
+
+async fn sitemap_handler() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        include_str!("../../dashboard/sitemap.xml"),
+    )
 }
 
 async fn apply_security_headers(
@@ -1899,9 +1915,17 @@ FwIDAQAB
     }
 
     async fn send_http(state: Arc<AppState>, raw_request: &str) -> (u16, String) {
+        send_http_with_static(state, raw_request, ".").await
+    }
+
+    async fn send_http_with_static(
+        state: Arc<AppState>,
+        raw_request: &str,
+        static_dir: &str,
+    ) -> (u16, String) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_app(state, ".".to_string());
+        let app = build_app(state, static_dir.to_string());
 
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -3482,5 +3506,81 @@ FwIDAQAB
         )
         .await;
         assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn public_seo_assets_are_served_with_safe_metadata_and_content_types() {
+        let state = test_state(None, Some(TEST_RSA_PUBLIC_PEM));
+        let dashboard = format!("{}/../dashboard", env!("CARGO_MANIFEST_DIR"));
+        let (status, llms_response) = send_http_with_static(
+            state.clone(),
+            "GET /llms.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            &dashboard,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            header_value(&llms_response, "content-type: ").as_deref(),
+            Some("text/plain; charset=utf-8")
+        );
+        let llms = llms_response.split_once("\r\n\r\n").unwrap().1;
+        assert!(llms.starts_with("# Micelia\n> "));
+        for forbidden in ["ü", "RUT", "precio", "prueba", "@"] {
+            assert!(!llms.to_lowercase().contains(&forbidden.to_lowercase()));
+        }
+
+        let (status, sitemap_response) = send_http_with_static(
+            state,
+            "GET /sitemap.xml HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            &dashboard,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            header_value(&sitemap_response, "content-type: ").as_deref(),
+            Some("application/xml; charset=utf-8")
+        );
+        let sitemap = sitemap_response.split_once("\r\n\r\n").unwrap().1;
+        assert!(sitemap.contains("https://micelia.pinguinoseguro.cl/"));
+        for url in [
+            "https://micelia.pinguinoseguro.cl/",
+            "https://micelia.pinguinoseguro.cl/biblioteca.html",
+            "https://micelia.pinguinoseguro.cl/articulos/receta_tacos/",
+            "https://micelia.pinguinoseguro.cl/articulos/guia_autocultivo/",
+        ] {
+            assert!(sitemap.contains(url), "missing canonical URL {url}");
+            assert!(llms.contains(url), "missing llms.txt URL {url}");
+        }
+        for excluded in ["/admin", "/login", "/api/"] {
+            assert!(!sitemap.contains(excluded));
+        }
+
+        let index = include_str!("../../dashboard/index.html");
+        let library = include_str!("../../dashboard/biblioteca.html");
+        for html in [index, library] {
+            assert!(html.contains("name=\"description\""));
+            assert!(html.contains("rel=\"canonical\""));
+            assert!(html.contains("property=\"og:title\""));
+            assert!(html.contains("name=\"twitter:card\""));
+            assert!(html.contains("type=\"application/ld+json\""));
+            assert!(html.contains("rel=\"alternate\" type=\"text/plain\" href=\"/llms.txt\""));
+            assert!(!html.contains('ü'));
+        }
+        let article_path = format!(
+            "{}/../dashboard/articulos/receta_tacos/index.html",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let article = std::fs::read_to_string(article_path).expect("generated public article");
+        for expected in [
+            "<link rel=\"canonical\" href=\"https://micelia.pinguinoseguro.cl/articulos/receta_tacos/\">",
+            "<link rel=\"alternate\" type=\"text/plain\" href=\"/llms.txt\">",
+            "property=\"og:title\"",
+            "name=\"twitter:card\"",
+            "type=\"application/ld+json\"",
+        ] {
+            assert!(article.contains(expected), "missing article metadata {expected}");
+        }
+        let robots = include_str!("../../dashboard/robots.txt");
+        assert!(robots.contains("Sitemap: https://micelia.pinguinoseguro.cl/sitemap.xml"));
     }
 }

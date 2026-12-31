@@ -2,6 +2,88 @@
 
 /* public.css - Estilo Orgánico Premium Nouveau para Portal Público de Micelia */
 
+.faq-section {
+    width: min(100%, 1200px);
+    margin: 0 auto;
+    padding: 5.5rem clamp(1.25rem, 4vw, 2rem) 6rem;
+    scroll-margin-top: 5rem;
+}
+
+.faq-heading {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(16rem, 0.8fr);
+    align-items: end;
+    gap: 2rem;
+    padding-bottom: 1.75rem;
+    border-bottom: 1px solid rgba(27, 46, 33, 0.22);
+}
+
+.faq-kicker {
+    margin-bottom: 0.55rem;
+    color: var(--text-muted-dark);
+    font-size: 0.9rem;
+    font-weight: 600;
+}
+
+.faq-heading h2 {
+    color: var(--text-primary-dark);
+    font-size: clamp(2rem, 4vw, 3rem);
+    line-height: 1.12;
+}
+
+.faq-intro {
+    max-width: 34rem;
+    color: var(--text-muted-dark);
+    font-size: 1rem;
+    line-height: 1.65;
+}
+
+.faq-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: clamp(1.5rem, 5vw, 4.5rem);
+    margin-top: 0.25rem;
+}
+
+.faq-item {
+    min-width: 0;
+    padding: 1.45rem 0 1.55rem;
+    border-bottom: 1px solid rgba(27, 46, 33, 0.16);
+}
+
+.faq-item dt {
+    margin-bottom: 0.55rem;
+    color: var(--text-primary-dark);
+    font-family: var(--font-serif);
+    font-size: clamp(1.25rem, 2vw, 1.55rem);
+    font-weight: 700;
+    line-height: 1.3;
+}
+
+.faq-item dd {
+    max-width: 38rem;
+    color: var(--text-muted-dark);
+    font-size: 1rem;
+    line-height: 1.7;
+}
+
+@media (max-width: 700px) {
+    .faq-section {
+        padding-top: 4rem;
+        padding-bottom: 4.5rem;
+    }
+
+    .faq-heading {
+        grid-template-columns: minmax(0, 1fr);
+        align-items: start;
+        gap: 0.8rem;
+    }
+
+    .faq-list {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
 :root {
     /* Paleta Principal según nuevo_css.jpeg */
     --bg-dark-forest: #1b2e21;     /* Header, Banners y tarjetas oscuras */
