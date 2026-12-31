@@ -7,7 +7,9 @@ mod truthsync;
 
 use std::{
     collections::HashMap,
+    future::Future,
     io,
+    pin::Pin,
     sync::{
         atomic::{AtomicI32, Ordering},
         Arc,
@@ -46,6 +48,8 @@ use crate::truthsync::{
 const DEFAULT_TCP_BIND_ADDR: &str = "127.0.0.1";
 const TCP_PORT: u16 = 4000;
 const HTTP_PORT: u16 = 8080;
+const PG_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+const PG_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; img-src 'self' data: blob:; media-src 'self'; connect-src 'self' ws: wss:; frame-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
 const PERMISSIONS_POLICY: &str = "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()";
 pub(crate) const PG_URL: &str = "postgresql://postgres:postgres@localhost:5432/micelia";
@@ -124,10 +128,49 @@ struct TenantBroadcastEvent {
     payload: serde_json::Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PgRetryConfig {
+    initial_delay: Duration,
+    max_delay: Duration,
+}
+
+impl Default for PgRetryConfig {
+    fn default() -> Self {
+        Self {
+            initial_delay: PG_RETRY_INITIAL_DELAY,
+            max_delay: PG_RETRY_MAX_DELAY,
+        }
+    }
+}
+
+impl PgRetryConfig {
+    fn next_delay(&self, current: Duration) -> Duration {
+        current.saturating_mul(2).min(self.max_delay)
+    }
+}
+
+type PgConnectionFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+type PgConnectOutcome<T> = Result<(T, PgConnectionFuture), String>;
+
+#[derive(Clone, Default)]
+struct PgHandle {
+    client: Arc<RwLock<Option<Arc<tokio_postgres::Client>>>>,
+}
+
+impl PgHandle {
+    async fn get(&self) -> Option<Arc<tokio_postgres::Client>> {
+        self.client.read().await.clone()
+    }
+
+    async fn set(&self, client: Option<Arc<tokio_postgres::Client>>) {
+        *self.client.write().await = client;
+    }
+}
+
 struct AppState {
     chambers: RwLock<HashMap<String, ChamberState>>,
     tx: broadcast::Sender<TenantBroadcastEvent>,
-    pg_client: Option<tokio_postgres::Client>,
+    pg_client: PgHandle,
     #[allow(dead_code)]
     redis_client: Option<redis::aio::Connection>,
     orders_api_token: Option<String>,
@@ -172,28 +215,6 @@ async fn main() {
         .filter(|t| is_valid_tenant_id(t))
         .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string());
 
-    // Conexión opcional a base de datos PostgreSQL (TruthSync + portal_tenants)
-    let pg_client = match tokio_postgres::connect(&pg_url, tokio_postgres::NoTls).await {
-        Ok((client, connection)) => {
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    eprintln!("Error de conexión en Postgres: {}", e);
-                }
-            });
-            println!(
-                "TruthSync: Conectado a PostgreSQL en {}",
-                sanitize_database_url(&pg_url)
-            );
-
-            init_pg_schema(&client, &default_tenant_id).await;
-            Some(client)
-        }
-        Err(_) => {
-            println!("TruthSync: Operando en modo 'Ledger local simulado' (Postgres offline)");
-            None
-        }
-    };
-
     // Conexión opcional a Redis (Caché de estado)
     let redis_conn = match redis::Client::open(redis_url.as_str()) {
         Ok(client) => match client.get_tokio_connection().await {
@@ -234,38 +255,18 @@ async fn main() {
     );
 
     let allow_memory_users = std::env::var("MICELIA_ALLOW_MEMORY_USERS").is_ok_and(|v| v == "1");
-    if !allow_memory_users && pg_client.is_none() {
-        eprintln!("AVISO: Sin PostgreSQL, los endpoints /api/admin/users responderán 503 hasta configurar la base o MICELIA_ALLOW_MEMORY_USERS=1 (solo desarrollo).");
-    }
     let portal = PortalStore::from_env();
     let store_origin = portal.as_ref().map(|p| p.origin.clone()).or_else(|| {
         parse_non_empty_env(std::env::var("STORE_PUBLIC_ORIGIN").ok())
             .map(|o| o.trim_end_matches('/').to_string())
             .filter(|o| portal::valid_base(o))
     });
-    let admin_users = if pg_client.is_some() {
-        match tokio_postgres::connect(&pg_url, tokio_postgres::NoTls).await {
-            Ok((client, connection)) => {
-                tokio::spawn(async move {
-                    if let Err(e) = connection.await {
-                        eprintln!("Error de conexión en Postgres (usuarios admin): {}", e);
-                    }
-                });
-                AdminUsersStore::with_pg(allow_memory_users, client)
-            }
-            Err(_) => {
-                eprintln!("AVISO: No se pudo abrir la conexión dedicada de usuarios del panel; /api/admin/users responderá 503.");
-                AdminUsersStore::new(allow_memory_users)
-            }
-        }
-    } else {
-        AdminUsersStore::new(allow_memory_users)
-    };
+    let admin_users = AdminUsersStore::new(allow_memory_users);
 
     let app_state = Arc::new(AppState {
         chambers: RwLock::new(initial_chambers),
         tx,
-        pg_client,
+        pg_client: PgHandle::default(),
         redis_client: redis_conn,
         orders_api_token,
         jwt_decoding_key,
@@ -273,13 +274,21 @@ async fn main() {
         portal,
         store_origin,
         admin_users,
-        default_tenant_id,
+        default_tenant_id: default_tenant_id.clone(),
         allow_memory_orders: std::env::var("MICELIA_ALLOW_MEMORY_ORDERS").is_ok_and(|v| v == "1"),
         memory_orders: RwLock::new(HashMap::new()),
         memory_ledger: RwLock::new(HashMap::new()),
         next_order_id: AtomicI32::new(1),
         next_ledger_id: AtomicI32::new(1),
     });
+
+    // PostgreSQL se conecta y reconecta en segundo plano para no bloquear el arranque.
+    spawn_pg_supervisors(
+        pg_url,
+        default_tenant_id.clone(),
+        app_state.clone(),
+        PgRetryConfig::default(),
+    );
 
     let state_tcp = app_state.clone();
     let state_http = app_state.clone();
@@ -310,6 +319,180 @@ async fn main() {
         http_port
     );
     axum::serve(listener_http, app).await.unwrap();
+}
+
+impl AppState {
+    async fn pg_client(&self) -> Option<Arc<tokio_postgres::Client>> {
+        self.pg_client.get().await
+    }
+}
+
+fn spawn_pg_supervisors(
+    pg_url: String,
+    default_tenant_id: String,
+    app_state: Arc<AppState>,
+    retry: PgRetryConfig,
+) {
+    let main_url = pg_url.clone();
+    let connect_url = pg_url.clone();
+    let state_for_activation = app_state.clone();
+    let tenant_for_activation = default_tenant_id;
+    let state_for_deactivation = app_state.clone();
+    tokio::spawn(supervise_pg_connection(
+        "TruthSync",
+        main_url,
+        retry,
+        move || {
+            let url = connect_url.clone();
+            async move { connect_pg(&url).await }
+        },
+        move |client| {
+            let state = state_for_activation.clone();
+            let tenant = tenant_for_activation.clone();
+            async move {
+                init_pg_schema(&client, &tenant).await;
+                state.pg_client.set(Some(Arc::new(client))).await;
+            }
+        },
+        move || {
+            let state = state_for_deactivation.clone();
+            async move {
+                state.pg_client.set(None).await;
+            }
+        },
+    ));
+
+    let admin_url = pg_url.clone();
+    let connect_url = pg_url;
+    let state_for_activation = app_state.clone();
+    let state_for_deactivation = app_state;
+    tokio::spawn(supervise_pg_connection(
+        "AdminUsers",
+        admin_url,
+        retry,
+        move || {
+            let url = connect_url.clone();
+            async move { connect_pg(&url).await }
+        },
+        move |client| {
+            let state = state_for_activation.clone();
+            async move {
+                state.admin_users.set_pg_client(Some(client)).await;
+            }
+        },
+        move || {
+            let state = state_for_deactivation.clone();
+            async move {
+                state.admin_users.set_pg_client(None).await;
+            }
+        },
+    ));
+}
+
+async fn connect_pg(url: &str) -> PgConnectOutcome<tokio_postgres::Client> {
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .map_err(|error| pg_error_text(&error))?;
+    let connection: PgConnectionFuture =
+        Box::pin(async move { connection.await.map_err(|error| pg_error_text(&error)) });
+    Ok((client, connection))
+}
+
+fn pg_error_text(error: &tokio_postgres::Error) -> String {
+    match error.as_db_error() {
+        Some(db) => format!("{}: {}", db.severity(), db.message()),
+        None => format!("{:?}", error),
+    }
+}
+
+async fn supervise_pg_connection<T, F, Fut, A, AFut, D, DFut>(
+    label: &'static str,
+    url: String,
+    retry: PgRetryConfig,
+    mut connect: F,
+    activate: A,
+    deactivate: D,
+) where
+    T: Send + 'static,
+    F: FnMut() -> Fut + Send,
+    Fut: Future<Output = PgConnectOutcome<T>> + Send,
+    A: Fn(T) -> AFut + Send,
+    AFut: Future<Output = ()> + Send,
+    D: Fn() -> DFut + Send,
+    DFut: Future<Output = ()> + Send,
+{
+    let mut delay = retry.initial_delay;
+    loop {
+        match connect().await {
+            Ok((client, connection)) => {
+                let (disconnect_tx, mut disconnect_rx) =
+                    tokio::sync::oneshot::channel::<Result<(), String>>();
+                tokio::spawn(async move {
+                    let result = connection.await;
+                    let _ = disconnect_tx.send(result);
+                });
+
+                let activated = {
+                    let activation = activate(client);
+                    tokio::pin!(activation);
+                    tokio::select! {
+                        _ = &mut activation => true,
+                        result = &mut disconnect_rx => {
+                            log_pg_disconnect(label, result);
+                            false
+                        }
+                    }
+                };
+
+                if activated {
+                    println!(
+                        "{}: Conectado a PostgreSQL en {}",
+                        label,
+                        sanitize_database_url(&url)
+                    );
+                    let result = disconnect_rx.await;
+                    log_pg_disconnect(label, result);
+                }
+
+                deactivate().await;
+                println!(
+                    "{}: Operando en modo 'Ledger local simulado' (Postgres offline)",
+                    label
+                );
+                delay = retry.initial_delay;
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => {
+                println!(
+                    "{}: Operando en modo 'Ledger local simulado' (Postgres offline)",
+                    label
+                );
+                eprintln!(
+                    "{}: fallo de conexión a PostgreSQL ({}); reintentando en {:?}",
+                    label, error, delay
+                );
+                tokio::time::sleep(delay).await;
+                delay = retry.next_delay(delay);
+            }
+        }
+    }
+}
+
+fn log_pg_disconnect(
+    label: &str,
+    result: Result<Result<(), String>, tokio::sync::oneshot::error::RecvError>,
+) {
+    match result {
+        Ok(Ok(())) => println!("{}: conexión con PostgreSQL cerrada; reconectando", label),
+        Ok(Err(error)) => eprintln!(
+            "{}: conexión con PostgreSQL perdida ({}); reconectando",
+            label, error
+        ),
+        Err(_) => eprintln!(
+            "{}: señal de conexión con PostgreSQL perdida; reconectando",
+            label
+        ),
+    }
 }
 
 async fn init_pg_schema(client: &tokio_postgres::Client, default_tenant_id: &str) {
@@ -659,7 +842,8 @@ async fn authorize_request(
         return err.into_response();
     }
 
-    if let Err(err) = check_tenant_active(state.pg_client.as_ref(), &auth.tenant_id).await {
+    let pg = state.pg_client().await;
+    if let Err(err) = check_tenant_active(pg.as_deref(), &auth.tenant_id).await {
         return err.into_response();
     }
 
@@ -878,7 +1062,8 @@ async fn resolve_public_tenant(
         .map(str::to_string)
         .unwrap_or_else(|| state.default_tenant_id.clone());
 
-    check_tenant_active(state.pg_client.as_ref(), &tenant_id).await?;
+    let pg = state.pg_client().await;
+    check_tenant_active(pg.as_deref(), &tenant_id).await?;
     Ok(tenant_id)
 }
 
@@ -1156,7 +1341,7 @@ async fn verify_truthsync(
 }
 
 async fn fetch_tenant_orders(state: &AppState, tenant_id: &str) -> Vec<OrderRecord> {
-    if let Some(ref pg) = state.pg_client {
+    if let Some(pg) = state.pg_client().await {
         let mut orders = Vec::new();
         let rows = pg
             .query(
@@ -1201,8 +1386,9 @@ async fn insert_tenant_order(
             "No se pudo guardar el pedido. Inténtalo nuevamente más tarde",
         )
     };
+    let pg = state.pg_client().await;
 
-    let prev_signature = if let Some(ref pg) = state.pg_client {
+    let prev_signature = if let Some(ref pg) = pg {
         pg.query_opt(
             "SELECT signature FROM truthsync_orders WHERE tenant_id = $1 ORDER BY id DESC LIMIT 1",
             &[&tenant_id],
@@ -1240,7 +1426,7 @@ async fn insert_tenant_order(
     );
 
     let now = current_utc_timestamp();
-    let new_id = if let Some(ref pg) = state.pg_client {
+    let new_id = if let Some(ref pg) = pg {
         pg.query_one(
             "INSERT INTO truthsync_orders (tenant_id, customer_name, customer_email, items, total_amount, status, prev_signature, signature)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
@@ -1278,7 +1464,7 @@ async fn insert_tenant_order(
         signature: signature.clone(),
     };
 
-    if state.pg_client.is_none() {
+    if pg.is_none() {
         let mut guard = state.memory_orders.write().await;
         guard
             .entry(tenant_id.to_string())
@@ -1324,7 +1510,7 @@ async fn update_tenant_order_status(
     let signature: String;
     let owner_email: String;
 
-    if let Some(ref pg) = state.pg_client {
+    if let Some(pg) = state.pg_client().await {
         let existing = pg
             .query_opt(
                 "SELECT status, signature, customer_email FROM truthsync_orders WHERE id = $1 AND tenant_id = $2",
@@ -1398,7 +1584,7 @@ async fn update_tenant_order_status(
 }
 
 async fn fetch_tenant_ledger(state: &AppState, tenant_id: &str) -> Vec<LedgerRecord> {
-    if let Some(ref pg) = state.pg_client {
+    if let Some(pg) = state.pg_client().await {
         let mut entries = Vec::new();
         let rows = pg
             .query(
@@ -1436,7 +1622,8 @@ async fn log_state_transition(
     from: &str,
     to: &str,
 ) {
-    let prev_signature = if let Some(ref pg) = state.pg_client {
+    let pg = state.pg_client().await;
+    let prev_signature = if let Some(ref pg) = pg {
         pg.query_opt(
             "SELECT signature FROM truthsync_ledger WHERE tenant_id = $1 ORDER BY id DESC LIMIT 1",
             &[&tenant_id],
@@ -1461,7 +1648,7 @@ async fn log_state_transition(
         tenant_id, from, to, signature
     );
 
-    if let Some(ref pg) = state.pg_client {
+    if let Some(ref pg) = pg {
         let res = pg
             .execute(
                 "INSERT INTO truthsync_ledger (tenant_id, cell_id, state_from, state_to, prev_signature, signature)
@@ -1897,7 +2084,7 @@ FwIDAQAB
         Arc::new(AppState {
             chambers: RwLock::new(chambers),
             tx,
-            pg_client: None,
+            pg_client: super::PgHandle::default(),
             redis_client: None,
             orders_api_token: orders_api_token.map(str::to_string),
             jwt_decoding_key: parse_jwt_public_key(jwt_public_pem.map(str::to_string)),
@@ -3582,5 +3769,241 @@ FwIDAQAB
         }
         let robots = include_str!("../../dashboard/robots.txt");
         assert!(robots.contains("Sitemap: https://micelia.pinguinoseguro.cl/sitemap.xml"));
+    }
+}
+
+#[cfg(test)]
+mod pg_reconnect_tests {
+    use super::{
+        connect_pg, init_pg_schema, supervise_pg_connection, PgConnectionFuture, PgHandle,
+        PgRetryConfig,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex,
+    };
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[derive(Debug)]
+    struct FakeClient {
+        id: usize,
+    }
+
+    #[test]
+    fn retry_delay_doubles_and_caps_at_max() {
+        let retry = PgRetryConfig {
+            initial_delay: Duration::from_millis(100),
+            max_delay: Duration::from_millis(350),
+        };
+        let second = retry.next_delay(Duration::from_millis(100));
+        assert_eq!(second, Duration::from_millis(200));
+        let third = retry.next_delay(second);
+        assert_eq!(third, Duration::from_millis(350));
+        assert_eq!(retry.next_delay(third), Duration::from_millis(350));
+    }
+
+    #[tokio::test]
+    async fn supervisor_retries_initial_failures_and_reconnects_after_disconnect() {
+        use tokio::sync::oneshot;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let activations = Arc::new(StdMutex::new(Vec::<usize>::new()));
+        let deactivations = Arc::new(AtomicUsize::new(0));
+
+        let (disconnect_tx, disconnect_rx) = oneshot::channel::<Result<(), String>>();
+        let disconnect_rx = Arc::new(tokio::sync::Mutex::new(Some(disconnect_rx)));
+
+        let connect_attempts = attempts.clone();
+        let connect = move || {
+            let attempt = connect_attempts.fetch_add(1, Ordering::SeqCst);
+            let disconnect_rx = disconnect_rx.clone();
+            async move {
+                match attempt {
+                    0 | 1 => Err("postgres offline".to_string()),
+                    2 => {
+                        let rx = disconnect_rx
+                            .lock()
+                            .await
+                            .take()
+                            .expect("primera conexión disponible");
+                        let connection: PgConnectionFuture = Box::pin(async move {
+                            rx.await
+                                .unwrap_or_else(|_| Err("señal perdida".to_string()))
+                        });
+                        Ok((FakeClient { id: 1 }, connection))
+                    }
+                    other => {
+                        let connection: PgConnectionFuture = Box::pin(std::future::pending());
+                        Ok((FakeClient { id: other }, connection))
+                    }
+                }
+            }
+        };
+
+        let activations_for_activate = activations.clone();
+        let activate = move |client: FakeClient| {
+            let activations = activations_for_activate.clone();
+            async move {
+                activations.lock().unwrap().push(client.id);
+            }
+        };
+        let deactivations_for_deactivate = deactivations.clone();
+        let deactivate = move || {
+            let deactivations = deactivations_for_deactivate.clone();
+            async move {
+                deactivations.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+
+        let retry = PgRetryConfig {
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(4),
+        };
+        let supervisor = tokio::spawn(supervise_pg_connection(
+            "TestPG",
+            "postgresql://user:secret@localhost:5432/test".to_string(),
+            retry,
+            connect,
+            activate,
+            deactivate,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if activations.lock().unwrap().first().copied() == Some(1) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("debe activar tras dos fallos iniciales");
+        assert!(attempts.load(Ordering::SeqCst) >= 3);
+        assert_eq!(*activations.lock().unwrap(), vec![1]);
+        assert_eq!(deactivations.load(Ordering::SeqCst), 0);
+
+        disconnect_tx
+            .send(Err("connection closed".to_string()))
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if activations.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("debe reconectar tras caer la conexión");
+        let seen = activations.lock().unwrap().clone();
+        assert_eq!(seen[0], 1);
+        assert!(
+            seen[1] >= 3,
+            "la reconexión debe usar un cliente nuevo: {seen:?}"
+        );
+        assert_eq!(deactivations.load(Ordering::SeqCst), 1);
+        supervisor.abort();
+    }
+
+    #[tokio::test]
+    async fn supervisor_retries_until_real_postgres_and_initializes_schema() {
+        let Some(url) = std::env::var("MICELIA_TEST_DATABASE_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        else {
+            eprintln!(
+                "MICELIA_TEST_DATABASE_URL no definido; se omite prueba de reconexión PostgreSQL"
+            );
+            return;
+        };
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let active_client = PgHandle::default();
+        let tenant = format!(
+            "reconn{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let retry = PgRetryConfig {
+            initial_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(20),
+        };
+
+        let connect_attempts = attempts.clone();
+        let valid_url = url.clone();
+        let connect = move || {
+            let attempt = connect_attempts.fetch_add(1, Ordering::SeqCst);
+            let valid_url = valid_url.clone();
+            async move {
+                let target = if attempt == 0 {
+                    // Primer intento contra un puerto local cerrado, sin credenciales.
+                    "postgresql://postgres@127.0.0.1:1/micelia".to_string()
+                } else {
+                    valid_url
+                };
+                connect_pg(&target).await
+            }
+        };
+
+        let active_for_activate = active_client.clone();
+        let tenant_for_activate = tenant.clone();
+        let activate = move |client: tokio_postgres::Client| {
+            let active = active_for_activate.clone();
+            let tenant = tenant_for_activate.clone();
+            async move {
+                init_pg_schema(&client, &tenant).await;
+                active.set(Some(Arc::new(client))).await;
+            }
+        };
+        let active_for_deactivate = active_client.clone();
+        let deactivate = move || {
+            let active = active_for_deactivate.clone();
+            async move {
+                active.set(None).await;
+            }
+        };
+
+        let supervisor = tokio::spawn(supervise_pg_connection(
+            "TestPGReal",
+            url.clone(),
+            retry,
+            connect,
+            activate,
+            deactivate,
+        ));
+
+        let client = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(client) = active_client.get().await {
+                    break client;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("debe conectar tras el primer intento fallido");
+
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        let row = client
+            .query_opt(
+                "SELECT display_name FROM portal_tenants WHERE id = $1",
+                &[&tenant],
+            )
+            .await
+            .expect("consultar tenant inicializado")
+            .expect("init_pg_schema debe crear el tenant por defecto");
+        let _: String = row.get(0);
+        client
+            .query(
+                "SELECT id FROM truthsync_orders WHERE tenant_id = $1 LIMIT 1",
+                &[&tenant],
+            )
+            .await
+            .expect("tabla truthsync_orders disponible tras init_pg_schema");
+        supervisor.abort();
     }
 }
