@@ -14,7 +14,7 @@ const faqEntries: Array<[string, string]> = [
     ],
     ["¿Dónde están?", "Estamos en Curanilahue, provincia de Arauco."],
     [
-        "¿Cómo cultivamos el hongo ostra?",
+        "¿Cómo cultivan el hongo ostra?",
         "Usamos paja de trigo de productores de la zona, preparamos el sustrato, incorporamos micelio en condiciones controladas y cuidamos el ambiente de incubación y fructificación antes de cosechar.",
     ],
     [
