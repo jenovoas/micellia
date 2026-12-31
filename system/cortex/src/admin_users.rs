@@ -198,6 +198,12 @@ impl AdminUsersStore {
         }
     }
 
+    /// Permite al supervisor de PostgreSQL adjuntar o retirar la conexión
+    /// dedicada cuando la base aparece o se cae en tiempo de ejecución.
+    pub(crate) async fn set_pg_client(&self, client: Option<tokio_postgres::Client>) {
+        *self.pg.lock().await = client;
+    }
+
     fn unavailable() -> AuthError {
         AuthError::unavailable(
             "users_store_unavailable",
@@ -1361,7 +1367,8 @@ pub async fn login(
         }
         None => state.default_tenant_id.clone(),
     };
-    check_tenant_active(state.pg_client.as_ref(), &tenant_id).await?;
+    let pg = state.pg_client().await;
+    check_tenant_active(pg.as_deref(), &tenant_id).await?;
 
     let Some(user) = state
         .admin_users
